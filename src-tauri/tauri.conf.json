@@ -1,0 +1,29 @@
+{
+  "productName": "FurtherMail",
+  "version": "0.1.0",
+  "identifier": "com.furthermail.client",
+  "build": { "frontendDist": "../dist" },
+  "app": {
+    "windows": [
+      {
+        "title": "FurtherMail",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 620
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self' blob:; font-src 'self' data: blob:; frame-src 'self'; object-src 'none'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/furtherhm/FurtherMail/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUzQzk1NTExNkQzOUQ0NkYKUldSdjFEbHRFVlhKNHlXRVRXbjNBMUNHeUphUGZkblA0Wi9ZcUVqU2xrck15UFVNc1dKZFppUGMK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  },
+  "bundle": { "icon": ["icons/icon.ico"] }
+}

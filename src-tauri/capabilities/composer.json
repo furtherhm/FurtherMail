@@ -1,0 +1,10 @@
+{
+  "identifier": "composer",
+  "windows": [
+    "compose-*"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
