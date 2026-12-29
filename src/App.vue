@@ -2137,7 +2137,7 @@ onUnmounted(() => {
   <main v-if="!composing" :inert="modal === 'settings'" :style="layout" :class="[density, { resizing: dragging }]">
     <aside v-show="!collapsed" id="mail-sidebar">
       <div class="logo">
-        <img src="./icon.svg" width="32" height="32" alt="" />FurtherMail<b />
+        <i><Mail /></i>FurtherMail<b />
         <button
           class="theme"
           @click="toggleTheme"

@@ -1,4 +1,4 @@
-<p align="center"><img src="src/icon.svg" width="88" alt="FurtherMail"></p>
+<p align="center"><img src="src-tauri/icons/icon.png" width="88" alt="FurtherMail"></p>
 
 # FurtherMail
 
