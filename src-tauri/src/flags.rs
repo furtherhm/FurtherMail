@@ -63,6 +63,17 @@ impl Store {
 
     pub fn flush_flags(&self) -> Result<()> {
         let db = self.db()?;
+        let removed = db.execute(
+            "DELETE FROM pending_flag WHERE NOT EXISTS (
+                SELECT 1 FROM mail m JOIN folder f ON f.id=m.folder AND f.validity=m.validity
+                WHERE m.id=pending_flag.mail_id AND m.uid IS NOT NULL
+            )",
+            [],
+        )?;
+        if removed > 0 {
+            self.notify_changed();
+            self.update_tray();
+        }
         let mut stmt = db.prepare(
             "SELECT f.name,f.validity,m.uid,m.id,p.kind,p.value
  FROM pending_flag p JOIN mail m ON p.mail_id=m.id JOIN folder f
@@ -150,7 +161,7 @@ impl Store {
             }
         }
         let _ = s.logout();
-        self.job.changed();
+        self.notify_changed();
         self.update_tray();
         ensure!(rejected == 0, "{rejected} 个标记待确认 · {reason}");
         Ok(())

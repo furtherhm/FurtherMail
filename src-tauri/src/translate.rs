@@ -12,13 +12,13 @@ const BATCH_SEGMENTS: usize = 80;
 const MAX_PARALLEL: usize = 3;
 const MODE_COUNT: usize = 4;
 
-const SYSTEM: &str = r#"你是专业的邮件翻译助手。用户给出一个 JSON 对象：subject 是邮件主题（可为空），sender 是发件人（仅用于理解上下文，不要翻译也不要在输出中出现），segments 是按段落划分的邮件文本数组。
+const SYSTEM: &str = r#"你是专业的邮件翻译助手。用户给出一个 JSON 对象：subject 是邮件主题（可为空），sender 是发件人（仅用于理解上下文，不要翻译也不要在输出中出现），segments 是待翻译的邮件段落数组，每一项包含 id 和 text。
 请把邮件内容翻译成目标语言，只输出一个 JSON 对象，不要输出解释或 markdown 代码块。
 要求：
-1. 输出格式为 {"subject":"...","segments":[...]}
-2. segments 数组的长度和顺序必须与输入完全一致，逐段对应
-3. 已经是目标语言的段落原样返回
-4. 人名、公司名、产品名、邮箱地址、网址、订单号、代码、型号保持原样
+1. 输出格式为 {"subject":"...","segments":[{"id":0,"text":"..."}]}
+2. segments 中每一项的 id 必须与输入一一对应，不得遗漏、重复或新增
+3. 已经是目标语言的内容原样返回
+4. 人名、公司名、产品名、邮箱地址、网址、订单号、代码、股票代码、型号保持原样
 5. 占位符 ⟦0⟧、⟦1⟧ 等代表内嵌图片位置，必须原样保留在译文的对应位置，不得增删或改写
 6. 保留主题中的 Re:、Fwd:、回复：、转发：等前缀
 7. 译文准确、通顺，符合邮件语体，不要意译过度"#;
@@ -33,9 +33,20 @@ struct TranslateConfig {
     target: String,
 }
 
-struct ChatReply {
-    value: Value,
+struct ChatContent {
+    content: String,
     mode: usize,
+}
+
+enum AskOutcome {
+    Parsed {
+        subject: String,
+        slots: Vec<Option<String>>,
+        mode: usize,
+    },
+    Malformed {
+        mode: usize,
+    },
 }
 
 fn fnv1a(bytes: &[u8]) -> String {
@@ -59,17 +70,66 @@ fn strip_fence(content: &str) -> &str {
     text
 }
 
-fn parse_translation(value: &Value, count: usize) -> Option<(String, Vec<String>)> {
-    let segments = value["segments"].as_array()?;
-    if segments.len() != count {
-        return None;
+fn parse_json_content(content: &str) -> Option<Value> {
+    let cleaned = strip_fence(content);
+    if let Ok(value) = serde_json::from_str::<Value>(cleaned) {
+        return Some(value);
     }
-    let mut out = Vec::with_capacity(count);
-    for item in segments {
-        out.push(item.as_str()?.to_string());
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    if start < end {
+        return serde_json::from_str::<Value>(&cleaned[start..=end]).ok();
     }
+    None
+}
+
+fn parse_translation(value: &Value, count: usize) -> (String, Vec<Option<String>>) {
     let subject = value["subject"].as_str().unwrap_or_default().trim().to_string();
-    Some((subject, out))
+    let mut slots: Vec<Option<String>> = vec![None; count];
+    let Some(segments) = value.get("segments") else {
+        return (subject, slots);
+    };
+    if let Some(items) = segments.as_array() {
+        if items.iter().all(|item| item.is_string()) {
+            if items.len() == count {
+                for (index, item) in items.iter().enumerate() {
+                    slots[index] = item.as_str().map(str::to_string);
+                }
+            }
+            return (subject, slots);
+        }
+        for item in items {
+            let index = match item.get("id") {
+                Some(Value::Number(number)) => number.as_u64().map(|v| v as usize),
+                Some(Value::String(text)) => text.trim().parse::<usize>().ok(),
+                _ => None,
+            };
+            let Some(index) = index else {
+                continue;
+            };
+            if index >= count {
+                continue;
+            }
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("translation").and_then(Value::as_str));
+            if let Some(text) = text {
+                slots[index].get_or_insert_with(|| text.to_string());
+            }
+        }
+        return (subject, slots);
+    }
+    if let Some(map) = segments.as_object() {
+        for (key, value) in map {
+            if let (Ok(index), Some(text)) = (key.trim().parse::<usize>(), value.as_str()) {
+                if index < count {
+                    slots[index].get_or_insert_with(|| text.to_string());
+                }
+            }
+        }
+    }
+    (subject, slots)
 }
 
 // Mode 0 asks gateways that support it to skip model thinking, which is the
@@ -112,7 +172,12 @@ fn api_error(text: &str) -> String {
     detail.trim().to_string()
 }
 
-fn chat(config: &TranslateConfig, key: &str, prompt: &str, start: usize) -> Result<ChatReply> {
+fn chat_content(
+    config: &TranslateConfig,
+    key: &str,
+    prompt: &str,
+    start: usize,
+) -> Result<ChatContent> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(15))
@@ -153,52 +218,163 @@ fn chat(config: &TranslateConfig, key: &str, prompt: &str, start: usize) -> Resu
         let value: Value = serde_json::from_str(&text).context("翻译接口响应不是有效 JSON")?;
         let content = value["choices"][0]["message"]["content"]
             .as_str()
-            .context("翻译接口响应缺少内容")?;
-        let cleaned = strip_fence(content);
-        let parsed = serde_json::from_str::<Value>(cleaned).with_context(|| {
-            format!(
-                "翻译结果格式异常：{}",
-                content.trim().chars().take(120).collect::<String>()
-            )
-        })?;
-        return Ok(ChatReply { value: parsed, mode });
+            .context("翻译接口响应缺少内容")?
+            .to_string();
+        return Ok(ChatContent { content, mode });
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("翻译接口不可用")))
 }
 
-fn batch_chat(
+fn ask_segments(
     config: &TranslateConfig,
     key: &str,
-    input: &Value,
+    subject: &str,
+    sender: &str,
+    segments: &[String],
     start: usize,
-) -> Result<(String, Vec<String>, usize)> {
-    let count = input["segments"].as_array().map(Vec::len).unwrap_or_default();
-    let subject = input["subject"].as_str().unwrap_or_default();
-    let prompt = format!(
-        "请把下面的邮件内容翻译成{}。只输出 JSON，不要输出其他文字：\n{}",
-        config.target, input
-    );
-    let first = chat(config, key, &prompt, start)?;
-    if let Some((translated_subject, segments)) = parse_translation(&first.value, count) {
-        let subject = if subject.trim().is_empty() {
-            String::new()
-        } else {
-            translated_subject
-        };
-        return Ok((subject, segments, first.mode));
-    }
-    let retry = format!(
-        "{prompt}\n\n必须只输出合法 JSON 对象，segments 数组长度必须为 {count}，与输入顺序一一对应，占位符 ⟦n⟧ 原样保留。"
-    );
-    let second = chat(config, key, &retry, first.mode)?;
-    let (translated_subject, segments) =
-        parse_translation(&second.value, count).context("翻译结果格式异常，请重试或更换模型")?;
-    let subject = if subject.trim().is_empty() {
-        String::new()
+    strict: bool,
+) -> Result<AskOutcome> {
+    let items: Vec<Value> = segments
+        .iter()
+        .enumerate()
+        .map(|(index, text)| json!({"id": index, "text": text}))
+        .collect();
+    let input = json!({
+        "subject": subject,
+        "sender": sender,
+        "segments": items,
+    });
+    let instruction = if strict {
+        "只输出一个合法 JSON 对象，不要输出解释或 markdown 代码块；segments 中每一项的 id 必须与输入完全一致，不能遗漏、重复或新增"
     } else {
-        translated_subject
+        "只输出 JSON，不要输出其他文字"
     };
-    Ok((subject, segments, second.mode))
+    let prompt = format!(
+        "请把下面的邮件内容翻译成{}。{}：\n{}",
+        config.target, instruction, input
+    );
+    let reply = chat_content(config, key, &prompt, start)?;
+    let Some(value) = parse_json_content(&reply.content) else {
+        return Ok(AskOutcome::Malformed { mode: reply.mode });
+    };
+    let (subject, slots) = parse_translation(&value, segments.len());
+    Ok(AskOutcome::Parsed {
+        subject,
+        slots,
+        mode: reply.mode,
+    })
+}
+
+fn plain_translate(
+    config: &TranslateConfig,
+    key: &str,
+    text: &str,
+    start: usize,
+) -> Result<(String, usize)> {
+    let prompt = format!(
+        "请把下面的内容翻译成{}。只输出译文，不要输出解释或 markdown 代码块：\n{}",
+        config.target, text
+    );
+    let reply = chat_content(config, key, &prompt, start)?;
+    let output = strip_fence(reply.content.trim()).to_string();
+    if output.is_empty() {
+        anyhow::bail!("翻译结果格式异常，请重试或更换模型");
+    }
+    Ok((output, reply.mode))
+}
+
+type Batch = (String, Vec<String>, usize, usize);
+
+fn translate_batch(
+    config: &TranslateConfig,
+    key: &str,
+    subject: &str,
+    sender: &str,
+    segments: &[String],
+    start: usize,
+) -> Result<Batch> {
+    let count = segments.len();
+    let mut outcome = ask_segments(config, key, subject, sender, segments, start, false)?;
+    let complete = matches!(&outcome, AskOutcome::Parsed { slots, .. } if slots.iter().any(Option::is_some));
+    if !complete {
+        outcome = ask_segments(config, key, subject, sender, segments, start, true)?;
+    }
+    match outcome {
+        AskOutcome::Parsed {
+            subject: translated_subject,
+            mut slots,
+            mode,
+        } => {
+            if !slots.iter().any(Option::is_some) {
+                if count > 1 {
+                    return split_batch(config, key, subject, sender, segments, mode);
+                }
+                let (text, mode) = plain_translate(config, key, &segments[0], mode)?;
+                return Ok((subject.to_string(), vec![text], mode, 0));
+            }
+            let translated = if translated_subject.is_empty() {
+                subject.to_string()
+            } else {
+                translated_subject
+            };
+            let missing: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.is_none().then_some(index))
+                .collect();
+            let mut used_mode = mode;
+            if !missing.is_empty() {
+                let subset: Vec<String> = missing
+                    .iter()
+                    .map(|&index| segments[index].clone())
+                    .collect();
+                if let Ok(AskOutcome::Parsed {
+                    slots: part,
+                    mode: retry_mode,
+                    ..
+                }) = ask_segments(config, key, subject, sender, &subset, mode, true)
+                {
+                    for (offset, &index) in missing.iter().enumerate() {
+                        if let Some(Some(text)) = part.get(offset) {
+                            slots[index] = Some(text.clone());
+                        }
+                    }
+                    used_mode = used_mode.min(retry_mode);
+                }
+            }
+            let missing_count = slots.iter().filter(|slot| slot.is_none()).count();
+            let results = slots
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| value.unwrap_or_else(|| segments[index].clone()))
+                .collect();
+            Ok((translated, results, used_mode, missing_count))
+        }
+        AskOutcome::Malformed { mode } => {
+            if count > 1 {
+                return split_batch(config, key, subject, sender, segments, mode);
+            }
+            let (text, mode) = plain_translate(config, key, &segments[0], mode)?;
+            Ok((subject.to_string(), vec![text], mode, 0))
+        }
+    }
+}
+
+fn split_batch(
+    config: &TranslateConfig,
+    key: &str,
+    subject: &str,
+    sender: &str,
+    segments: &[String],
+    start: usize,
+) -> Result<Batch> {
+    let mid = segments.len() / 2;
+    let (translated, mut left, mode, missing) =
+        translate_batch(config, key, subject, sender, &segments[..mid], start)?;
+    let (_, right, right_mode, right_missing) =
+        translate_batch(config, key, subject, sender, &segments[mid..], mode)?;
+    left.extend(right);
+    Ok((translated, left, mode.min(right_mode), missing + right_missing))
 }
 
 impl Store {
@@ -355,6 +531,7 @@ impl Store {
         let config = self.translate_config()?;
         let hash = fnv1a(
             serde_json::to_string(&json!({
+                "format": 2,
                 "base": config.base_url,
                 "model": config.model,
                 "target": config.target,
@@ -406,20 +583,22 @@ impl Store {
             start = end;
         }
         let start_mode = self.translate_mode();
-        let run = |range: &(usize, usize)| -> Result<(String, Vec<String>, usize)> {
-            let input = json!({
-                "subject": &subject,
-                "sender": &sender,
-                "segments": &segments[range.0..range.1],
-            });
-            batch_chat(&config, &key, &input, start_mode)
+        let run = |range: &(usize, usize)| -> Result<Batch> {
+            translate_batch(
+                &config,
+                &key,
+                &subject,
+                &sender,
+                &segments[range.0..range.1],
+                start_mode,
+            )
         };
-        let mut outcomes: Vec<(String, Vec<String>, usize)> = Vec::with_capacity(batches.len());
+        let mut outcomes: Vec<Batch> = Vec::with_capacity(batches.len());
         if batches.len() == 1 {
             outcomes.push(run(&batches[0])?);
         } else {
             for chunk in batches.chunks(MAX_PARALLEL) {
-                let mut part: Vec<Result<(String, Vec<String>, usize)>> = Vec::with_capacity(chunk.len());
+                let mut part: Vec<Result<Batch>> = Vec::with_capacity(chunk.len());
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = chunk
                         .iter()
@@ -444,7 +623,9 @@ impl Store {
         let mut results: Vec<String> = Vec::with_capacity(segments.len());
         let mut translated_subject = subject.clone();
         let mut used_mode = MODE_COUNT;
-        for (index, (subj, part, used)) in outcomes.into_iter().enumerate() {
+        let mut missing = 0;
+        for (index, (subj, part, used, count)) in outcomes.into_iter().enumerate() {
+            missing += count;
             if index == 0 && !subject.is_empty() {
                 translated_subject = subj;
             }
@@ -453,6 +634,10 @@ impl Store {
         }
         if used_mode < MODE_COUNT {
             self.remember_mode(used_mode);
+        }
+        if missing > 0 {
+            return Ok(json!({"subject": translated_subject, "segments": results,
+                "missing": missing, "cached": false}));
         }
         let payload = json!({
             "subject": translated_subject,
@@ -472,12 +657,8 @@ impl Store {
     pub fn translate_test(&self) -> Result<Value> {
         let config = self.translate_config()?;
         let key = self.translate_key()?;
-        let input = json!({
-            "subject": "Test",
-            "sender": "",
-            "segments": ["Hello, this is a translation test."],
-        });
-        let (subject, segments, mode) = batch_chat(&config, &key, &input, 0)?;
+        let segments = vec!["Hello, this is a translation test.".to_string()];
+        let (subject, segments, mode, _) = translate_batch(&config, &key, "Test", "", &segments, 0)?;
         self.remember_mode(mode);
         Ok(json!({
             "subject": subject,

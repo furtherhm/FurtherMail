@@ -34,10 +34,11 @@ use std::{
     },
     time::Duration,
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 mod translate;
 mod updates;
 mod import;
+mod startup;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Account {
@@ -65,6 +66,8 @@ struct StorageConfig {
     storage: String,
     #[serde(default)]
     migrate_from: String,
+    #[serde(default)]
+    import_requested: bool,
 }
 fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
@@ -80,58 +83,10 @@ fn read_storage_config(base: &Path) -> StorageConfig {
 }
 fn write_storage_config(base: &Path, config: &StorageConfig) -> Result<()> {
     fs::create_dir_all(base)?;
-    fs::write(
-        base.join("storage.json"),
-        serde_json::to_string(config)?,
-    )?;
-    Ok(())
-}
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&src, &dst)?;
-        } else if entry.file_type()?.is_file() {
-            if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(&src), fs::metadata(&dst)) {
-                if dst_meta.is_file() && dst_meta.len() == src_meta.len() {
-                    continue;
-                }
-            }
-            fs::copy(&src, &dst)?;
-        }
-    }
-    Ok(())
-}
-fn migrate_storage(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
-    fs::create_dir_all(to.join("eml"))?;
-    if same_path(from, to) {
-        return Ok(());
-    }
-    let db = from.join("mail.db");
-    if db.exists() {
-        fs::copy(&db, to.join("mail.db"))?;
-        for suffix in ["-wal", "-shm"] {
-            let src = from.join(format!("mail.db{suffix}"));
-            let dst = to.join(format!("mail.db{suffix}"));
-            if src.exists() {
-                fs::copy(&src, &dst)?;
-            } else {
-                let _ = fs::remove_file(&dst);
-            }
-        }
-    }
-    let eml = from.join("eml");
-    if eml.exists() {
-        copy_dir(&eml, &to.join("eml"))?;
-    }
-    let drafts = from.join("drafts");
-    if drafts.exists() {
-        copy_dir(&drafts, &to.join("drafts"))?;
-    }
+    let mut tmp = tempfile::NamedTempFile::new_in(base)?;
+    serde_json::to_writer(tmp.as_file_mut(), config)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(base.join("storage.json"))?;
     Ok(())
 }
 // Reserve the writer before reading. A stale WAL snapshot cannot be upgraded
@@ -170,6 +125,13 @@ fn writer_reserves_before_read_without_blocking_readers() -> Result<()> {
 }
 
 impl Store {
+    pub fn announce(&self) {
+        let _ = self.app.emit_to("main", "mail-changed", ());
+    }
+    pub fn notify_changed(&self) {
+        self.job.changed();
+        self.announce();
+    }
     fn db(&self) -> Result<Connection> {
         let db = Connection::open(self.root.join("mail.db"))?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -236,7 +198,7 @@ impl Store {
                "targets":targets,
         "signature":db.query_row("SELECT coalesce((SELECT value FROM setting WHERE key='signature'),'')",[],|r|r.get::<_,String>(0))?,
         "hideClassifiedInbox":db.query_row("SELECT coalesce((SELECT value FROM setting WHERE key='hide_classified_inbox'),'0')",[],|r|r.get::<_,String>(0))? == "1",
-        "pendingFlags":db.query_row("SELECT count(*) FROM pending_flag p JOIN mail m ON p.mail_id=m.id JOIN folder f ON m.folder=f.id AND m.validity=f.validity",[],|r|r.get::<_,i64>(0))?,
+        "pendingFlags":db.query_row("SELECT count(*) FROM pending_flag p JOIN mail m ON p.mail_id=m.id JOIN folder f ON m.folder=f.id AND m.validity=f.validity WHERE m.uid IS NOT NULL",[],|r|r.get::<_,i64>(0))?,
         "mailTotal":db.query_row("SELECT count(*) FROM mail_location",[],|r|r.get::<_,i64>(0))?,
         "indexedPending":db.query_row("SELECT count(*) FROM index_queue WHERE failed=0",[],|r|r.get::<_,i64>(0))?,
         "indexFailures":db.query_row("SELECT count(*) FROM index_queue WHERE failed=1",[],|r|r.get::<_,i64>(0))?,
@@ -262,14 +224,7 @@ impl Store {
         if same_path(&target, &self.root) {
             return Ok(json!({"path": target, "same": true}));
         }
-        ensure!(
-            same_path(&target, &self.base) || !target.join("mail.db").exists(),
-            "所选目录已包含 FurtherMail 数据，请选择其他目录"
-        );
-        fs::create_dir_all(&target)?;
-        let probe = target.join(".furthermail-write-test");
-        fs::write(&probe, b"ok").context("所选目录不可写，请检查权限")?;
-        let _ = fs::remove_file(&probe);
+        startup::validate_destination(&self.root, &target, &self.base)?;
         let storage = if same_path(&target, &self.base) {
             String::new()
         } else {
@@ -279,6 +234,7 @@ impl Store {
             &self.base,
             &StorageConfig {
                 storage,
+                import_requested: false,
                 migrate_from: self.root.to_string_lossy().into_owned(),
             },
         )?;
@@ -294,6 +250,7 @@ impl Store {
             &self.base,
             &StorageConfig {
                 storage: String::new(),
+                import_requested: false,
                 migrate_from: self.root.to_string_lossy().into_owned(),
             },
         )?;
@@ -440,6 +397,17 @@ impl Store {
             "translate_save" => return self.save_translate(&p),
             "translate_test" => return self.translate_test(),
             "mail_row" => return search::row(&self.db()?, p["id"].as_i64().unwrap_or_default()),
+            "can_import" => return Ok(json!(import::legacy(&self.base)?.is_some())),
+            "request_import" => {
+                ensure!(composer::active(&self.app).is_none(), "请先保存并关闭写信窗口");
+                ensure!(!self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM account)", [], |r| r.get::<_, bool>(0))?, "当前已有邮箱账户");
+                ensure!(import::legacy(&self.base)?.is_some(), "未找到 FMail 数据，请检查原目录");
+                let mut config = read_storage_config(&self.base);
+                ensure!(config.migrate_from.is_empty(), "请先完成存储目录迁移");
+                config.import_requested = true;
+                write_storage_config(&self.base, &config)?;
+                self.app.restart();
+            }
             "choose_storage" => return self.choose_storage(),
             "reset_storage" => return self.reset_storage(),
             "restart" => self.app.restart(),
@@ -474,9 +442,13 @@ fn localize_folder_titles(db: &Connection) -> Result<()> {
 async fn request(
     window: tauri::Window,
     state: tauri::State<'_, Store>,
+    startup: tauri::State<'_, startup::Startup>,
     op: String,
     p: Value,
 ) -> Result<Value, String> {
+    if startup.pending() {
+        return Err("正在处理启动迁移任务".into());
+    }
     let db = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || db.dispatch(&window, &op, p).map_err(|e| format!("{e:#}")))
         .await
@@ -523,43 +495,33 @@ fn main() {
         })
         .setup(move |app| {
             let base = app.path().app_local_data_dir()?;
-            if !sent_only {
-                import::offer(&base).context("导入旧版邮件失败")?;
-            }
-            fs::create_dir_all(&base)?;
-            let mut config = read_storage_config(&base);
-            let configured = if config.storage.trim().is_empty() {
-                base.clone()
-            } else {
-                PathBuf::from(config.storage.trim())
-            };
-            if !config.migrate_from.trim().is_empty() {
-                let from = PathBuf::from(config.migrate_from.trim());
-                if from.exists() && !same_path(&from, &configured) {
-                    migrate_storage(&from, &configured)
-                        .context("迁移邮件数据失败，请检查目标目录空间和权限")?;
-                }
-                config.migrate_from.clear();
-                write_storage_config(&base, &config)?;
-            }
-            let root = configured;
-            fs::create_dir_all(root.join("eml"))?;
-            let store = Store {
-                app: app.handle().clone(),
-                base,
-                root,
-                job: Default::default(),
-            };
-            let db = store.db()?;
-            let version = env!("CARGO_PKG_VERSION");
-            updates::backup_before_upgrade(&db, &store.root, version)
-                .context("升级前备份失败，已停止数据库迁移")?;
-            db.execute_batch(include_str!("schema.sql"))?;
-            db.execute("INSERT OR REPLACE INTO setting(key,value) VALUES('app_version',?1)", [version])?;
-            localize_folder_titles(&db)?;
-            store.load_schedule(&db)?;
-            drop(db);
             if sent_only {
+                fs::create_dir_all(&base)?;
+                let config = read_storage_config(&base);
+                let configured = if config.storage.trim().is_empty() {
+                    base.clone()
+                } else {
+                    PathBuf::from(config.storage.trim())
+                };
+                if !config.migrate_from.is_empty() || config.import_requested {
+                    return Err("请先打开 FurtherMail 完成数据迁移".into());
+                }
+                fs::create_dir_all(configured.join("eml"))?;
+                let store = Store {
+                    app: app.handle().clone(),
+                    base,
+                    root: configured,
+                    job: Default::default(),
+                };
+                let db = store.db()?;
+                let version = env!("CARGO_PKG_VERSION");
+                updates::backup_before_upgrade(&db, &store.root, version)
+                    .context("升级前备份失败，已停止数据库迁移")?;
+                db.execute_batch(include_str!("schema.sql"))?;
+                db.execute("INSERT OR REPLACE INTO setting(key,value) VALUES('app_version',?1)", [version])?;
+                localize_folder_titles(&db)?;
+                store.load_schedule(&db)?;
+                drop(db);
                 // No listener, pending flag writes or outbound mail in this mode.
                 std::thread::spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -605,16 +567,85 @@ fn main() {
                 });
                 return Ok(());
             }
+            let mut configured = base.clone();
+            let mut pending: Option<startup::Pending> = None;
+            if let Some(source) = import::candidate(&base).context("导入旧版邮件失败")? {
+                pending = Some(startup::Pending {
+                    kind: startup::Kind::Fmail { legacy: source.legacy },
+                    from: source.root,
+                    to: if read_storage_config(&base).import_requested {
+                        base.join(format!("import-{}", uuid::Uuid::new_v4()))
+                    } else {
+                        base.clone()
+                    },
+                });
+            } else {
+                fs::create_dir_all(&base)?;
+                let mut config = read_storage_config(&base);
+                if config.import_requested {
+                    config.import_requested = false;
+                    write_storage_config(&base, &config)?;
+                }
+                configured = if config.storage.trim().is_empty() {
+                    base.clone()
+                } else {
+                    PathBuf::from(config.storage.trim())
+                };
+                if !config.migrate_from.trim().is_empty() {
+                    let from = PathBuf::from(config.migrate_from.trim());
+                    if !same_path(&from, &configured) {
+                        pending = Some(startup::Pending {
+                            kind: startup::Kind::Move,
+                            from,
+                            to: configured.clone(),
+                        });
+                    } else {
+                        config.migrate_from.clear();
+                        write_storage_config(&base, &config)?;
+                    }
+                }
+            }
+            let has_pending = pending.is_some();
+            let store = Store {
+                app: app.handle().clone(),
+                base: base.clone(),
+                root: if has_pending { base.clone() } else { configured.clone() },
+                job: Default::default(),
+            };
+            app.manage(startup::Startup::new(pending));
             app.manage(store.clone());
             #[cfg(target_os = "macos")]
             macos::init(app.handle());
             background::tray(app)?;
+            if has_pending {
+                background::open(app.handle());
+                return Ok(());
+            }
+            fs::create_dir_all(configured.join("eml"))?;
+            let db = store.db()?;
+            let version = env!("CARGO_PKG_VERSION");
+            updates::backup_before_upgrade(&db, &store.root, version)
+                .context("升级前备份失败，已停止数据库迁移")?;
+            db.execute_batch(include_str!("schema.sql"))?;
+            db.execute("INSERT OR REPLACE INTO setting(key,value) VALUES('app_version',?1)", [version])?;
+            localize_folder_titles(&db)?;
+            store.load_schedule(&db)?;
+            drop(db);
             store.start_indexer();
             store.start_contacts();
             store.start();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![request, updates::update_app])
+        .invoke_handler(tauri::generate_handler![
+            request,
+            updates::update_app,
+            startup::startup_info,
+            startup::startup_start,
+            startup::startup_finish,
+            startup::startup_cancel,
+            startup::startup_reselect,
+            startup::startup_skip
+        ])
         .build(context)
         .expect("FurtherMail 启动失败")
         .run(|_app, _event| {

@@ -237,8 +237,9 @@ impl Store {
     pub fn archive(&self, raw: &[u8], mid: &str, a: &Account) -> String {
         let local = self.keep_sent(raw, mid, a);
         self.job.mail_written();
+        self.announce();
         let remote = self.upload_sent(raw, mid, a);
-        self.job.request(background::RECENT_SENT | background::FLAGS);
+        self.job.request(background::RECENT_SENT | background::FLAGS | background::INBOX);
         match (local, remote) {
             (_, Ok(())) => "邮件已发送，已归档到服务器".into(),
             (Ok(()), Err(e)) => format!("邮件已发送，本机已保存。服务器归档未确认，请勿重发。{e}"),

@@ -1,13 +1,24 @@
 // Import a snapshot only after consent. Never point both clients at one database.
+use super::startup::Reporter;
 use super::*;
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 
-pub fn offer(base: &Path) -> Result<()> {
-    if base.join("mail.db").exists() || base.join("storage.json").exists() {
-        return Ok(());
+pub struct LegacySource {
+    pub legacy: PathBuf,
+    pub root: PathBuf,
+}
+
+pub fn candidate(base: &Path) -> Result<Option<LegacySource>> {
+    if !read_storage_config(base).import_requested
+        && (base.join("mail.db").exists() || base.join("storage.json").exists()) {
+        return Ok(None);
     }
+    // Let the migration dialog handle locked or unreadable databases so users can skip.
+    legacy(base)
+}
+
+pub fn legacy(base: &Path) -> Result<Option<LegacySource>> {
     let Some(parent) = base.parent() else {
-        return Ok(());
+        return Ok(None);
     };
     let legacy = parent.join("com.fmail.client");
     let config = read_storage_config(&legacy);
@@ -16,55 +27,98 @@ pub fn offer(base: &Path) -> Result<()> {
     } else if !config.storage.is_empty() {
         PathBuf::from(config.storage)
     } else {
-        legacy
+        legacy.clone()
     };
     let file = root.join("mail.db");
     if !file.is_file() || same_path(&root, base) {
-        return Ok(());
+        return Ok(None);
     }
-    let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let configured: bool =
-        db.query_row("SELECT EXISTS(SELECT 1 FROM account)", [], |r| r.get(0))?;
-    if configured && MessageDialog::new()
-        .set_title("将 FMail 账户导入 FurtherMail？")
-        .set_description("请先退出 FMail。选择“是”将复制本机账户配置、邮件、草稿和设置，原数据保留。导入后请重新填写邮箱密码和翻译密钥。选择“否”将使用全新的数据目录。")
-        .set_buttons(MessageButtons::YesNo)
-        .show() == MessageDialogResult::Yes {
-        import(&db, &root, base)?;
+    let configured = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM account)", [], |r| r.get::<_, bool>(0)));
+    if matches!(configured, Ok(false)) {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(LegacySource { legacy, root }))
 }
 
-fn import(source: &Connection, root: &Path, base: &Path) -> Result<()> {
+pub fn db_estimate(root: &Path) -> u64 {
+    ["mail.db", "mail.db-wal"]
+        .iter()
+        .filter_map(|name| fs::metadata(root.join(name)).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+pub fn copy(root: &Path, base: &Path, reporter: &Reporter) -> Result<()> {
     fs::create_dir_all(base)?;
     let dest = base.join("mail.db");
     ensure!(!dest.exists(), "已有数据库，无法覆盖");
     let tmp = base.join(format!("import-{}.db", uuid::Uuid::new_v4()));
-    source.backup(
-        rusqlite::MAIN_DB,
-        &tmp,
-        None::<fn(rusqlite::backup::Progress)>,
-    )?;
-    let db = Connection::open(&tmp)?;
-    ensure!(
-        db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
-        "导入数据库校验失败"
-    );
-    db.execute("DELETE FROM setting WHERE key='translate_key_set'", [])?;
-    // Do not replay pending server-side actions from a second installation.
-    db.execute("DELETE FROM pending_flag", [])?;
-    drop(db);
-    for folder in ["eml", "drafts"] {
-        let src = root.join(folder);
-        if src.is_dir() {
-            ensure!(
-                !base.canonicalize()?.starts_with(src.canonicalize()?),
-                "无法导入嵌套的数据目录"
-            );
-            copy_dir(&src, &base.join(folder))?;
+    let result = (|| -> Result<()> {
+        let source = Connection::open_with_flags(
+            root.join("mail.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        ensure!(
+            source.query_row("SELECT EXISTS(SELECT 1 FROM account)", [], |r| r.get::<_, bool>(0))?,
+            "未找到可导入的 FMail 账户"
+        );
+        let estimate = db_estimate(root);
+        {
+            use rusqlite::backup::{Backup, StepResult};
+            let mut target = Connection::open(&tmp)?;
+            let backup = Backup::new(&source, &mut target)?;
+            loop {
+                reporter.check()?;
+                let status = backup.step(128)?;
+                let progress = backup.progress();
+                if progress.pagecount > 0 {
+                    let done = (progress.pagecount - progress.remaining).max(0) as u64;
+                    reporter.bytes(estimate.saturating_mul(done) / progress.pagecount as u64);
+                }
+                match status {
+                    StepResult::Done => break,
+                    StepResult::More => continue,
+                    _ => anyhow::bail!("数据库正被使用，请退出 FMail 后重试"),
+                }
+            }
         }
+        reporter.bytes(estimate);
+        reporter.file_done();
+        let db = Connection::open(&tmp)?;
+        ensure!(
+            db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
+            "导入数据库校验失败"
+        );
+        db.execute("DELETE FROM setting WHERE key='translate_key_set'", [])?;
+        // Do not replay pending server-side actions from a second installation.
+        db.execute("DELETE FROM pending_flag", [])?;
+        drop(db);
+        for folder in ["eml", "drafts"] {
+            let src = root.join(folder);
+            if src.is_dir() {
+                ensure!(
+                    !base.canonicalize()?.starts_with(src.canonicalize()?),
+                    "无法导入嵌套的数据目录"
+                );
+                super::startup::copy_dir(&src, &base.join(folder), reporter)?;
+            }
+        }
+        fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(tmp, dest)?;
+    result
+}
+
+pub fn delete(root: &Path, legacy: &Path) -> Result<()> {
+    super::startup::remove_entries(root)?;
+    let _ = fs::remove_file(legacy.join("storage.json"));
+    let _ = fs::remove_dir(legacy);
+    let _ = fs::remove_dir(root);
     Ok(())
 }
 
@@ -78,8 +132,10 @@ fn isolated_import_preserves_original() -> Result<()> {
     let db = Connection::open(old.join("mail.db"))?;
     db.execute_batch(include_str!("schema.sql"))?;
     db.execute_batch("INSERT INTO account VALUES (1,'test'); INSERT INTO setting VALUES('translate_key_set','1');")?;
-    import(&db, &old, &new)?;
-    assert!(import(&db, &old, &new).is_err());
+    let reporter = Reporter::new(None, "test", 0, 0);
+    copy(&old, &new, &reporter)?;
+    let reporter = Reporter::new(None, "test", 0, 0);
+    assert!(copy(&old, &new, &reporter).is_err());
     let copy = Connection::open(new.join("mail.db"))?;
     assert_eq!(
         copy.query_row("SELECT data FROM account", [], |r| r.get::<_, String>(0))?,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
+import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useMailFeed, type Row } from "./useMailFeed";
 import { useMailLayout } from "./useMailLayout";
@@ -236,7 +236,7 @@ const folder = ref(0),
   selected = ref<Row>(),
   detail = ref<Detail>(),
   plain = ref(false);
-const translated = ref<{ html?: string; text?: string; subject: string }>();
+const translated = ref<{ missing: number; html?: string; text?: string; subject: string }>();
 const showTranslated = ref(false);
 const translating = ref(false);
 let translateRequest = 0;
@@ -257,6 +257,52 @@ const confirmTitle = ref("");
 const confirmMessage = ref("");
 const confirmOk = ref("确定");
 const confirmDanger = ref(false);
+const canImport = ref(false);
+type MigrationTask = { done: boolean; kind: "fmail" | "move"; from: string; to: string };
+type MigrationProgress = { processed: number; total: number; files: number; totalFiles: number };
+const migration = ref<MigrationTask | null>(null);
+const migrationCard = ref<HTMLElement | null>(null);
+const migrationPhase = ref<"offer" | "copy" | "failed" | "done" | "confirm" | "finishing">("offer");
+const migrationProgress = reactive<MigrationProgress>({ processed: 0, total: 0, files: 0, totalFiles: 0 });
+const migrationError = ref("");
+const migrationBusy = ref(false);
+const cancelling = ref(false);
+const cleanupFailed = ref(false);
+const migrationMessage = computed(() => {
+  const detail = migrationError.value;
+  if (detail.includes("已取消")) return "复制已取消，原数据未更改。";
+  if (cleanupFailed.value) return "未能完成清理。请使用新数据，并保留原目录中的剩余文件。";
+  if (/选择空目录|选择其他存储目录|相互嵌套/.test(detail)) return "请另选一个独立的空目录。";
+  if (/空间|disk full|os error (112|28)\b/i.test(detail)) return "磁盘空间不足，请释放空间后重试。";
+  if (/权限|denied|os error (5|13)\b/i.test(detail)) return "无法读写目录，请检查访问权限后重试。";
+  if (/未找到|原存储设备/.test(detail)) return "找不到原数据，请连接原存储设备后重试。";
+  if (/校验/.test(detail)) return "数据校验未通过，请关闭其他邮件程序后重试。";
+  return migration.value?.kind === "fmail"
+    ? "导入未完成，请退出 FMail 并检查磁盘空间和目录权限。"
+    : "迁移未完成，请检查存储设备、可用空间和目录权限。";
+});
+let unlistenStorage: (() => void) | undefined;
+let unlistenMailChanged: (() => void) | undefined;
+const migrationPercent = computed(() =>
+  migrationProgress.total > 0
+    ? Math.min(100, Math.floor((migrationProgress.processed * 100) / migrationProgress.total))
+    : 0,
+);
+const migrationMb = (bytes: number) => (bytes / 1048576).toFixed(1) + " MB";
+const migrationStatus = computed(() => {
+  if (cancelling.value) return "正在取消…";
+  if (!migrationProgress.total) return "正在检查原数据…";
+  if (migrationPercent.value === 100) return "正在校验复制结果…";
+  return "已复制 " + Math.floor(migrationPercent.value / 10) * 10 + "%";
+});
+watch([migration, migrationPhase], async () => {
+  await nextTick();
+  const card = migrationCard.value;
+  if (!card) return;
+  const target = card.querySelector<HTMLElement>("button[data-safe]:not(:disabled)")
+    ?? card.querySelector<HTMLElement>("button.primary:not(:disabled)");
+  (target ?? card).focus();
+});
 let confirmResolve: ((value: boolean) => void) | null = null;
 const inputOpen = ref(false);
 const inputTitle = ref("");
@@ -694,6 +740,16 @@ function classifyOne(event: Event) {
   if (id) attempt(() => moveLocal([id], target));
 }
 function onKeydown(e: KeyboardEvent) {
+  if (migration.value) {
+    if (e.key === "Escape" && !e.repeat) {
+      e.preventDefault();
+      if (migrationPhase.value === "copy") void migrationCancel();
+      else if (migrationPhase.value === "confirm") migrationPhase.value = "done";
+      else if (migrationPhase.value === "done") void migrationFinish(false);
+      else if (!migrationBusy.value) void migrationSkip();
+    }
+    return;
+  }
   if (previewFiles.value.length || e.key !== "Delete") return;
   if (modal.value || contactsOpen.value || tool.value || confirmOpen.value || inputOpen.value) return;
   const t = e.target as HTMLElement | null;
@@ -1060,7 +1116,7 @@ async function chooseStorage() {
   if (
     await askConfirm(
       "更改存储目录",
-      `邮件数据将迁移到：\n${result.path}\n\n需要重启 FurtherMail 完成迁移，是否立即重启？`,
+      `邮件数据将迁移到：\n${result.path}\n\n重启后会显示复制进度，复制完成后可选择是否删除原数据。是否立即重启？`,
       "立即重启",
     )
   ) {
@@ -1074,7 +1130,7 @@ async function resetStorage() {
   if (
     !(await askConfirm(
       "恢复默认存储目录",
-      `将邮件数据迁移回默认目录：\n${info.value.defaultRoot}\n\n需要重启 FurtherMail 完成迁移，是否立即重启？`,
+      `将邮件数据迁移回默认目录：\n${info.value.defaultRoot}\n\n重启后会显示复制进度，复制完成后可选择是否删除原数据。是否立即重启？`,
       "立即重启",
     ))
   )
@@ -1090,6 +1146,92 @@ async function resetStorage() {
   }
   modal.value = "";
   await call("restart");
+}
+async function requestImport() {
+  if (await askConfirm("导入 FMail 数据？", "重启后可选择导入。数据将复制到独立目录，当前目录会保留。", "重启并继续")) {
+    await call("request_import");
+  }
+}
+async function migrationReselect() {
+  if (migrationBusy.value || !migration.value) return;
+  migrationBusy.value = true;
+  let target: string | null = null;
+  try {
+    target = await invoke<string | null>("startup_reselect");
+  } catch (e) {
+    migrationError.value = String(e);
+  } finally {
+    migrationBusy.value = false;
+  }
+  if (target) {
+    migration.value.to = target;
+    await migrationCopy();
+  }
+}
+async function migrationCancel() {
+  if (cancelling.value || migrationPhase.value !== "copy") return;
+  cancelling.value = true;
+  try {
+    await invoke("startup_cancel");
+  } catch (e) {
+    cancelling.value = false;
+    migrationError.value = String(e);
+  }
+}
+async function migrationCopy() {
+  if (!migration.value || migrationBusy.value) return;
+  migrationBusy.value = true;
+  migrationError.value = "";
+  migrationPhase.value = "copy";
+  migrationProgress.processed = 0;
+  migrationProgress.total = 0;
+  migrationProgress.files = 0;
+  migrationProgress.totalFiles = 0;
+  try {
+    unlistenStorage?.();
+    unlistenStorage = await listen<MigrationProgress>("storage-progress", (event) => {
+      Object.assign(migrationProgress, event.payload);
+    });
+    if (cancelling.value) throw new Error("已取消复制");
+    const result = await invoke<MigrationProgress>("startup_start");
+    Object.assign(migrationProgress, result);
+    migrationPhase.value = "done";
+  } catch (e) {
+    migrationError.value = String(e);
+    migrationPhase.value = "failed";
+  } finally {
+    unlistenStorage?.();
+    unlistenStorage = undefined;
+    cancelling.value = false;
+    migrationBusy.value = false;
+  }
+}
+async function migrationFinish(removeData: boolean) {
+  if (migrationBusy.value) return;
+  migrationBusy.value = true;
+  migrationError.value = "";
+  migrationPhase.value = "finishing";
+  try {
+    await invoke("startup_finish", { remove: removeData });
+  } catch (e) {
+    cleanupFailed.value = removeData;
+    migrationError.value = String(e);
+    migrationPhase.value = "done";
+    migrationBusy.value = false;
+  }
+}
+async function migrationSkip() {
+  if (migrationBusy.value) return;
+  migrationBusy.value = true;
+  migrationError.value = "";
+  migrationPhase.value = "finishing";
+  try {
+    await invoke("startup_skip");
+  } catch (e) {
+    migrationError.value = String(e);
+    migrationPhase.value = "failed";
+    migrationBusy.value = false;
+  }
 }
 async function close() {
   if (pasting.value) return tell("正在读取附件，请稍后关闭");
@@ -1230,24 +1372,28 @@ const translateMail = async (force = false) => {
     selected.value?.id !== mail.id ||
     detail.value !== data;
   try {
-    const ask = (segments: string[], subject: string) =>
-      call<{ subject: string; segments: string[] }>("translate", {
+    let missing = 0;
+    const ask = async (segments: string[], subject: string) => {
+      const response = await call<{ subject: string; segments: string[]; missing?: number }>("translate", {
         id: mail.id,
         sender: mail.sender,
         subject,
         segments,
         force,
       });
+      missing += response.missing ?? 0;
+      return response;
+    };
     if (data.html) {
       const result = await translatedHtml(data.html, mail.subject, ask);
       if (stale()) return;
-      translated.value = { html: result.html, subject: result.subject };
+      translated.value = { missing, html: result.html, subject: result.subject };
       showTranslated.value = true;
       plain.value = false;
     } else {
       const result = await translatedText(data.text || "", mail.subject, ask);
       if (stale()) return;
-      translated.value = { text: result.text, subject: result.subject };
+      translated.value = { missing, text: result.text, subject: result.subject };
       showTranslated.value = true;
     }
   } catch (e) {
@@ -2102,19 +2248,38 @@ async function startComposer() {
 
 onMounted(() => {
   attempt(async () => {
-    unlistenNotice = await listen<string>("compose-notice", event => tell(event.payload));
+    unlistenNotice = await listen<string>("compose-notice", event => {
+      tell(event.payload);
+      if (!composing) attempt(() => refresh());
+    });
     if (composing) return startComposer();
+    unlistenMailChanged = await listen("mail-changed", () => {
+      if (!composing && !migration.value) attempt(() => refresh());
+    });
     unlistenNotificationError = await listen<string>("notification-error", event => {
       error.value = event.payload;
     });
     window.addEventListener("resize", measureAttachments);
     window.addEventListener("keydown", onKeydown);
-    loadContacts().catch(() => undefined);
-    loadSavedSearches().catch(() => undefined);
     unlisten = await listen<number>("open-mail", (event) => {
       attempt(() => openMail(event.payload));
     });
+    const task = await invoke<MigrationTask | null>("startup_info");
+    if (task) {
+      migration.value = task;
+      if (task.done) {
+        migrationPhase.value = "done";
+      } else if (task.kind === "fmail") {
+        migrationPhase.value = "offer";
+      } else {
+        await migrationCopy();
+      }
+      return;
+    }
+    loadContacts().catch(() => undefined);
+    loadSavedSearches().catch(() => undefined);
     await refresh();
+    if (!acc.value) canImport.value = await call<boolean>("can_import").catch(() => false);
     document.addEventListener("visibilitychange", pollStatus);
     timer = window.setInterval(pollStatus, 3000);
   });
@@ -2126,6 +2291,8 @@ onUnmounted(() => {
   unlisten?.();
   unlistenNotice?.();
   unlistenNotificationError?.();
+  unlistenStorage?.();
+  unlistenMailChanged?.();
   window.removeEventListener("keydown", pasteShortcut, true);
   window.removeEventListener("paste", pasteFiles, true);
   window.removeEventListener("resize", measureAttachments);
@@ -2134,7 +2301,7 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <main v-if="!composing" :inert="modal === 'settings'" :style="layout" :class="[density, { resizing: dragging }]">
+  <main v-if="!composing" :inert="modal === 'settings' || !!migration" :style="layout" :class="[density, { resizing: dragging }]">
     <aside v-show="!collapsed" id="mail-sidebar">
       <div class="logo">
         <i><Mail /></i>FurtherMail<b />
@@ -2539,6 +2706,9 @@ onUnmounted(() => {
                   : "翻译"
             }}
           </button>
+          <small v-if="showTranslated && translated?.missing" role="status" class="translation-warning">
+            {{ translated.missing }} 个段落未能翻译，已保留原文
+          </small>
           <button
             v-if="showTranslated"
             :disabled="translating"
@@ -2623,6 +2793,7 @@ onUnmounted(() => {
       <button class="primary" v-if="!acc" @click="settings()">
         添加邮箱账户<ArrowRight />
       </button>
+      <button v-if="!acc && canImport" @click="attempt(requestImport)">导入 FMail 数据</button>
       <div class="hint">
         <ShieldCheck />已读和星标会同步到服务器 · 关闭窗口后驻留托盘或菜单栏
       </div>
@@ -3445,6 +3616,70 @@ onUnmounted(() => {
     </div>
   </div>
   <AttachmentPreview v-if="previewFiles.length" :files="previewFiles" :start="previewStart" :call="call" @close="previewFiles = []" />
+  <div class="overlay top" v-if="migration">
+    <div ref="migrationCard" class="dialog-card migration-card" role="dialog" aria-modal="true" aria-labelledby="migration-title" tabindex="-1">
+      <template v-if="migrationPhase === 'offer'">
+        <h2 id="migration-title">将 FMail 账户导入 FurtherMail？</h2>
+        <p>检测到本机 FMail 数据：
+{{ migration.from }}</p>
+        <p>请先退出 FMail。导入会复制账户配置、邮件、草稿和设置，默认保留原数据。导入后请重新填写邮箱密码和翻译密钥。</p>
+        <p>选择“稍后导入”后，可在添加邮箱账户前从欢迎页继续导入。</p>
+        <div class="line">
+          <button type="button" @click="migrationSkip">稍后导入</button>
+          <button type="button" class="primary" @click="migrationCopy">导入</button>
+        </div>
+      </template>
+      <template v-else-if="migrationPhase === 'copy'">
+        <h2 id="migration-title">{{ migration.kind === "fmail" ? "正在导入 FMail 数据" : "正在迁移存储目录" }}</h2>
+        <p>源目录：{{ migration.from }}
+目标目录：{{ migration.to }}</p>
+        <progress aria-label="复制邮件数据进度" :value="migrationProgress.total ? migrationProgress.processed : undefined" :max="migrationProgress.total || 1" />
+        <small v-if="migrationProgress.total && migrationPercent < 100 && !cancelling">
+          {{ migrationMb(migrationProgress.processed) }} / {{ migrationMb(migrationProgress.total) }} · {{ migrationPercent }}% · {{ migrationProgress.files }}/{{ migrationProgress.totalFiles }} 个文件
+        </small>
+        <small role="status" aria-live="polite" :class="{ 'migration-sr': migrationProgress.total && migrationPercent < 100 && !cancelling }">{{ migrationStatus }}</small>
+        <p>请保持 FurtherMail 运行{{ migration.kind === "fmail" ? "，并保持 FMail 关闭" : "" }}。</p>
+        <div class="line"><button type="button" :disabled="cancelling" @click="migrationCancel">取消复制</button></div>
+      </template>
+      <template v-else-if="migrationPhase === 'failed'">
+        <h2 id="migration-title">{{ migrationError.includes("已取消") ? "已取消复制" : "复制未完成" }}</h2>
+        <p>目标目录：{{ migration.to }}</p>
+        <div class="line">
+          <button type="button" data-safe @click="migrationSkip">{{ migration.kind === "fmail" ? "稍后导入" : "恢复原目录并重启" }}</button>
+          <button v-if="migration.kind === 'move'" type="button" :disabled="migrationBusy" @click="migrationReselect">重选目录…</button>
+          <button type="button" class="primary" :disabled="migrationBusy" @click="migrationCopy">重试</button>
+        </div>
+      </template>
+      <template v-else-if="migrationPhase === 'done'">
+        <h2 id="migration-title">复制完成</h2>
+        <p>新数据位置：{{ migration.to }}
+原数据位置：{{ migration.from }}</p>
+        <p>建议先保留原数据，确认邮件和草稿完整后再清理。历史备份会留在原目录。</p>
+        <div class="line">
+          <button v-if="!cleanupFailed" type="button" class="danger-text" @click="migrationPhase = 'confirm'">删除原数据…</button>
+          <button type="button" data-safe class="primary" @click="migrationFinish(false)">{{ cleanupFailed ? "保留剩余文件并重启" : "保留原数据" }}</button>
+        </div>
+      </template>
+      <template v-else-if="migrationPhase === 'confirm'">
+        <h2 id="migration-title">永久删除原数据？</h2>
+        <p>将删除以下目录中的原邮件数据库、邮件和草稿，此操作无法撤销。历史备份会保留。
+{{ migration.from }}</p>
+        <div class="line">
+          <button type="button" data-safe @click="migrationPhase = 'done'">取消</button>
+          <button type="button" class="danger-text" @click="migrationFinish(true)">永久删除</button>
+        </div>
+      </template>
+      <template v-else>
+        <h2 id="migration-title">正在完成操作</h2>
+        <p>处理完成后将重启 FurtherMail，请稍候…</p>
+        <progress aria-label="正在完成操作" />
+      </template>
+      <template v-if="migrationError">
+        <div role="alert" :class="{ 'migration-error': !migrationError.includes('已取消') }">{{ migrationMessage }}</div>
+        <details v-if="!migrationError.includes('已取消')"><summary>技术详情</summary><p>{{ migrationError }}</p></details>
+      </template>
+    </div>
+  </div>
   <button v-if="error" class="toast err" @click="error = ''">
     {{ error }} <X />
   </button>

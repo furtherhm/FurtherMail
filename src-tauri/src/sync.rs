@@ -730,6 +730,9 @@ impl Store {
             }
         }
         let _ = s.logout();
+        if added > 0 {
+            self.announce();
+        }
         Ok(format!(
             "{} · 新增 {added} 封 · 跳过 {failed} 项",
             if self.job.stop.load(Ordering::SeqCst) {

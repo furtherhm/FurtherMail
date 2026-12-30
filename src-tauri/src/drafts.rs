@@ -233,6 +233,7 @@ impl Store {
             db.execute("INSERT OR REPLACE INTO index_queue(id) VALUES(?)", [mail_id])?;
         }
         self.job.mail_written();
+        self.announce();
         let uploaded = match self.upload_draft(&a, &raw, &message_id) {
             Ok(()) => json!(true),
             Err(e) => json!({"ok": false, "warning": e.to_string()}),

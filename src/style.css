@@ -40,6 +40,7 @@ body {
   --icon-muted: #50515b;
   --overlay: #15151e40;
   --shadow: #161a3033;
+  --danger: #a51d18;
   color-scheme: light;
   background: var(--bg);
 }
@@ -71,6 +72,7 @@ body.dark {
   --icon-muted: #d1d1d6;
   --overlay: #00000080;
   --shadow: #00000099;
+  --danger: #ffa39a;
   color-scheme: dark;
 }
 main {
@@ -1447,3 +1449,20 @@ input::placeholder { color: var(--dim); }
 }
 .feed-new:hover { background: var(--primary-hover); }
 .update-link { color: var(--blue); background: var(--accent); margin: 5px 0; }
+.migration-card {
+  width: min(520px, 92vw);
+  max-height: 92vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.migration-card > * { flex-shrink: 0; }
+.migration-card .line { flex-wrap: wrap; }
+.migration-card summary { color: var(--blue); cursor: pointer; font-size: 13px; }
+.migration-card details p { margin-top: 6px; }
+.migration-card .migration-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.migration-card progress { width: 100%; accent-color: var(--blue); }
+.migration-card small { color: var(--dim); font-size: 12px; line-height: 1.6; white-space: normal; }
+.migration-card p, .migration-error { user-select: text; }
+.translation-warning { color: var(--danger); font-size: 13px; }
+.migration-error { color: var(--danger); font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.migration-card .danger-text { color: var(--danger); }

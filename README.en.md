@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [Download](https://github.com/furtherhm/FurtherMail/releases/latest) · [Privacy](PRIVACY.md) · [Apache 2.0](LICENSE)
 
-FurtherMail is a local-first desktop mail client built with Rust, Tauri 2, Vue 3 and SQLite. The first open-source release is 0.1.0. The interface is in Simplified Chinese.
+FurtherMail is a local-first desktop mail client built with Rust, Tauri 2, Vue 3 and SQLite. The current version is 0.1.1. The interface is in Simplified Chinese.
 
 ![FurtherMail inbox with fictional messages](docs/inbox.png)
 
@@ -12,7 +12,7 @@ On Windows x64, download the NSIS setup executable. WebView2 is required. On App
 
 Add one IMAP account and configure SMTP with the same credentials. Use an app password if required. OAuth is not supported. Choose 保存并同步 to save and sync. Initial sync can download substantial mail and attachments. Read flags, stars and deletions can affect the server.
 
-Browse by date, search locally, save filters, organize with rules and folders, compose rich text, preview attachments and optionally translate individual messages. Before importing an existing FMail account, quit FMail and back up its data. Import copies local data to a separate directory and requires re-entering credentials.
+Browse by date, search locally, save filters, organize with rules and folders, compose rich text, preview attachments and optionally translate individual messages. Before importing an existing FMail account, quit FMail and back up its data. Import copies local data to a separate directory and requires re-entering credentials. You can defer import and return from the welcome screen before adding an account. You can cancel copying. Keep the originals until you verify your messages and drafts. Permanently deleting the originals leaves existing backups in their original directory.
 
 Under 设置 → 关于与更新 you can disable startup checks or download a signed release. Close compose windows and confirm before installation. The updater verifies the package signature and version. Database snapshots exclude raw messages, draft attachments and system credentials.
 

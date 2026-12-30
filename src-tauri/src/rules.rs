@@ -141,8 +141,11 @@ impl Actions {
     pub fn queue(&self, tx: &Connection, id: i64) -> Result<()> {
         for (key, enabled) in [("seen", self.seen), ("star", self.star)] {
             if enabled {
-                tx.prepare_cached("INSERT OR REPLACE INTO pending_flag VALUES(?,?,1)")?
-                    .execute(params![id, key])?;
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO pending_flag(mail_id,kind,value)
+                     SELECT id,?,1 FROM mail WHERE id=? AND uid IS NOT NULL",
+                )?
+                .execute(params![key, id])?;
             }
         }
         for target in &self.targets {
@@ -309,7 +312,7 @@ impl Store {
         if flags {
             self.job.request(background::FLAGS);
         }
-        self.job.changed();
+        self.notify_changed();
         self.update_tray();
         Ok(json!({"applied":applied,"skipped":preview.changes.len()-applied}))
     }
