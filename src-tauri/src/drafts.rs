@@ -143,7 +143,9 @@ impl Store {
             )?;
             let mut owners = self.job.draft_windows.lock().unwrap();
             db.commit()?;
-            owners.insert(id, label.to_owned());
+            if !label.is_empty() {
+                owners.insert(id, label.to_owned());
+            }
             id
         };
         let text = p["text"].as_str().unwrap_or_default();

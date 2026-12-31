@@ -6,6 +6,7 @@ import {
   PenLine,
   Languages,
   SlidersHorizontal,
+  Plug,
   Info,
   X,
 } from "lucide-vue-next";
@@ -22,6 +23,7 @@ const pages = [
     icon: SlidersHorizontal,
     color: "#626b7c",
   },
+  { id: "mcp", title: "MCP 服务", icon: Plug, color: "#147b71" },
   { id: "updates", title: "关于与更新", icon: Info, color: "#2563bb" },
 ] as const;
 export type SettingsPage = (typeof pages)[number]["id"];

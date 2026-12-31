@@ -284,20 +284,17 @@ impl Store {
             "FurtherMail · 点击打开".into()
         };
         if let Some(tray) = self.app.tray_by_id("main") {
-            if let Some(base) = self.app.default_window_icon() {
-                let icon = badge::unread(base, unread.min(100) as u32);
-                if tray.set_icon(Some(icon)).is_ok() && tray.set_tooltip(Some(&tooltip)).is_ok() {
-                    *last = Some(unread);
+            if last.map(|n| n > 0) != Some(unread > 0) {
+                let Some(base) = self.app.default_window_icon() else {
+                    return;
+                };
+                if tray.set_icon(Some(badge::unread(base, unread > 0))).is_err() {
+                    return;
                 }
             }
-        }
-        if let Some(window) = self.app.get_webview_window("main") {
-            let title = if unread > 0 {
-                format!("FurtherMail ({unread})")
-            } else {
-                "FurtherMail".into()
-            };
-            let _ = window.set_title(&title);
+            if tray.set_tooltip(Some(&tooltip)).is_ok() {
+                *last = Some(unread);
+            }
         }
     }
     fn work(&self) {

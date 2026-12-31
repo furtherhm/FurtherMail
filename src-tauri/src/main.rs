@@ -18,6 +18,7 @@ mod local;
 mod sent;
 use background::Job;
 mod message;
+mod mcp;
 mod preview;
 mod search;
 mod sync;
@@ -260,6 +261,7 @@ impl Store {
     fn run(&self, op: &str, p: Value) -> Result<Value> {
         let id = p["id"].as_i64().unwrap_or_default();
         match op {
+            "mcp_status" | "mcp_save" | "mcp_rotate" | "mcp_token" | "mcp_confirm" | "mcp_quoted" => return mcp::control(self, op, p),
             "state" => return self.state(),
             "pulse" => return Ok(self.pulse()),
             "set_schedule" => self.save_schedule(p)?,
@@ -631,6 +633,7 @@ fn main() {
             localize_folder_titles(&db)?;
             store.load_schedule(&db)?;
             drop(db);
+            mcp::init(&store);
             store.start_indexer();
             store.start_contacts();
             store.start();

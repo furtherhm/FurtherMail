@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [下载最新版本](https://github.com/furtherhm/FurtherMail/releases/latest) · [贡献指南](CONTRIBUTING.md) · [隐私说明](PRIVACY.md)
 
-FurtherMail 是一款本地优先的桌面邮件客户端，使用 Rust、Tauri 2、Vue 3 和 SQLite 构建。支持 Windows x64 和 Apple Silicon Mac。当前版本为 0.1.1，界面为简体中文。
+FurtherMail 是一款本地优先的桌面邮件客户端，使用 Rust、Tauri 2、Vue 3 和 SQLite 构建。支持 Windows x64 和 Apple Silicon Mac。当前版本为 0.2.0，界面为简体中文。
 
 ![收件箱、连续滚动列表和邮件阅读区，使用虚构示例邮件](docs/inbox.png)
 
@@ -12,8 +12,8 @@ FurtherMail 是一款本地优先的桌面邮件客户端，使用 Rust、Tauri 
 
 | 平台 | 从 Releases 下载 | 使用说明 |
 | --- | --- | --- |
-| Windows x64 | `FurtherMail_0.1.1_x64-setup.exe` | 运行安装程序，需要 WebView2 Runtime |
-| macOS Apple Silicon | `FurtherMail_0.1.1_aarch64.dmg` | 打开映像，将 FurtherMail.app 复制到有写入权限的应用程序目录后启动 |
+| Windows x64 | `FurtherMail_0.2.0_x64-setup.exe` | 运行安装程序，需要 WebView2 Runtime |
+| macOS Apple Silicon | `FurtherMail_0.2.0_aarch64.dmg` | 打开映像，将 FurtherMail.app 复制到有写入权限的应用程序目录后启动 |
 
 Mac 安装包为临时签名，未经 Apple 公证。Windows 安装包未使用 Authenticode 证书。系统可能阻止打开或提示来源未验证。可按下方说明自行构建。
 
@@ -26,6 +26,10 @@ Mac 安装包为临时签名，未经 Apple 公证。Windows 安装包未使用 
 - 写信支持富文本、表格、图片、附件、签名及草稿。支持 PDF、图片、文档、表格和文本预览，复杂排版可能与原文件不同。
 - 使用本地文件夹和规则整理邮件。已读、星标和删除操作可能同步至服务器，永久删除前请确认选择范围。
 - 可选翻译支持 OpenAI 兼容接口。启用前请阅读[数据流说明](PRIVACY.md)。
+
+## 本地 MCP 服务
+
+在「设置 → MCP 服务」中启用，按需授权并复制 Codex 或 Claude Code 配置。建议先将发送策略设为「禁止发送」，用「请总结收件箱最近十封邮件」验证读取。配置中包含私密令牌，请勿提交到仓库。详见 [接入与验证](docs/mcp.md)。
 
 ## 从 FMail 导入
 

@@ -3,6 +3,8 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useMailFeed, type Row } from "./useMailFeed";
 import { useMailLayout } from "./useMailLayout";
+import McpPanel from "./McpPanel.vue";
+import McpReview from "./McpReview.vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import { useUpdates } from "./useUpdates";
 import SettingsWindow, { type SettingsPage } from "./SettingsWindow.vue";
@@ -10,14 +12,17 @@ import SignatureDialog from "./SignatureDialog.vue";
 import { defaultFont, fonts, sizes, loadSignature, SignatureBlock, signatureHtml, signatureRange, type Signature } from "./signature";
 import AttachmentPreview from "./AttachmentPreview.vue";
 import { canPreview, type PreviewFile } from "./preview";
+import MailContextMenu from "./MailContextMenu.vue";
 import MailTools from "./MailTools.vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { renderMail } from "./mailHtml";
 import { translatedHtml, translatedText } from "./translate";
 import { tableFromClipboard, type PastedTable } from "./pasteTable";
+import { replyQuote, replyBody, type ReplyRequest } from "./replyBody";
 import { cleanPaste, collectBody, plainToHtml, prepareReplyHtml } from "./composeHtml";
 import { useEditor, EditorContent } from "@tiptap/vue-3";
+import Code from "@tiptap/extension-code";
 import StarterKit from "@tiptap/starter-kit";
 import {
   Color,
@@ -512,6 +517,70 @@ async function refresh(force = true) {
   }
   if (force || changed) await list();
 }
+const contextMenu = ref<{ row: Row; ids: number[]; x: number; y: number }>();
+let anchorId: number | undefined;
+let shortcutSelection = false;
+function clearSelection() {
+  selectedIds.value = [];
+  selectMode.value = false;
+  shortcutSelection = false;
+  anchorId = undefined;
+  moveTarget.value = "";
+}
+watch(() => JSON.stringify(listParams()), () => {
+  contextMenu.value = undefined;
+  clearSelection();
+}, { flush: "sync" });
+watch(selectedIds, ids => {
+  if (shortcutSelection && !ids.length) clearSelection();
+});
+function selectRow(r: Row, event: MouseEvent | KeyboardEvent) {
+  const additive = event.ctrlKey || event.metaKey;
+  if (!additive && !event.shiftKey) {
+    if (shortcutSelection) clearSelection();
+    anchorId = r.id;
+    openRow(r);
+    return;
+  }
+  event.preventDefault();
+  const anchor = rows.value.findIndex(x => x.id === anchorId);
+  if (!selectMode.value) {
+    shortcutSelection = true;
+    selectMode.value = true;
+    if (additive && anchor >= 0 && selected.value?.id === anchorId)
+      selectedIds.value = [rows.value[anchor].id];
+  }
+  if (event.shiftKey) {
+    const end = rows.value.findIndex(x => x.id === r.id);
+    if (end < 0) return;
+    const start = anchor < 0 ? end : anchor;
+    const range = rows.value.slice(Math.min(start, end), Math.max(start, end) + 1).map(x => x.id);
+    selectedIds.value = additive ? [...new Set([...selectedIds.value, ...range])] : range;
+    if (anchor < 0) anchorId = r.id;
+  } else {
+    toggleSelectId(r.id);
+    anchorId = r.id;
+  }
+}
+function showMailMenu(row: Row, e: MouseEvent | KeyboardEvent) {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const pointer = e instanceof MouseEvent && (e.clientX || e.clientY);
+  contextMenu.value = {
+    row,
+    ids: selectedSet.value.has(row.id) ? [...selectedIds.value] : [row.id],
+    x: pointer ? e.clientX : rect.left + 16,
+    y: pointer ? e.clientY : rect.top + 20,
+  };
+}
+function menuAction(action: (ids: number[], row: Row) => Promise<void>) {
+  const menu = contextMenu.value;
+  contextMenu.value = undefined;
+  if (menu) attempt(() => action(menu.ids, menu.row));
+}
+function menuClassify(target: string) {
+  menuAction((ids, row) => moveLocal(ids,
+    ids.length === 1 && row.localIds.includes(Number(target)) ? "remove:" + target : target));
+}
 function updateSelected(id: number, checked: boolean) {
   if (checked) {
     if (!selectedIds.value.includes(id))
@@ -519,17 +588,15 @@ function updateSelected(id: number, checked: boolean) {
   } else selectedIds.value = selectedIds.value.filter((x) => x !== id);
 }
 function toggleSelect(id: number, e: Event) {
+  anchorId = id;
   updateSelected(id, (e.target as HTMLInputElement).checked);
 }
 function toggleSelectId(id: number) {
   updateSelected(id, !selectedIds.value.includes(id));
 }
 function toggleSelectMode() {
-  selectMode.value = !selectMode.value;
-  if (!selectMode.value) {
-    selectedIds.value = [];
-    moveTarget.value = "";
-  }
+  if (selectMode.value) clearSelection();
+  else selectMode.value = true;
 }
 function toggleAll(e: Event) {
   const checked = (e.target as HTMLInputElement).checked;
@@ -563,13 +630,10 @@ async function deleteIds(ids: number[]) {
     await refresh();
   }
 }
-async function batchFlag(key: "seen" | "star", value: boolean) {
-  if (!selectedIds.value.length) return;
-  await call("flag_many", {
-    ids: [...selectedIds.value],
-    key,
-    value,
-  });
+async function batchFlag(key: "seen" | "star", value: boolean, ids = [...selectedIds.value]) {
+  if (!ids.length) return;
+  await call("flag_many", { ids, key, value });
+  if (selected.value && ids.includes(selected.value.id)) selected.value[key] = value;
   await refresh();
 }
 const systemFolders = computed(() => info.value.folders.filter(f => f.id < 0));
@@ -716,7 +780,8 @@ async function moveLocal(ids: number[], target: string) {
   if (remove) target = target.slice(7);
   const result = await call<string>("move", { ids, target, remove });
   tell(result);
-  selectedIds.value = [];
+  const changed = new Set(ids);
+  selectedIds.value = selectedIds.value.filter(id => !changed.has(id));
   moveTarget.value = "";
   const id = selected.value?.id;
   await refresh();
@@ -750,7 +815,7 @@ function onKeydown(e: KeyboardEvent) {
     }
     return;
   }
-  if (previewFiles.value.length || e.key !== "Delete") return;
+  if (previewFiles.value.length || contextMenu.value || document.querySelector("dialog[open]")) return;
   if (modal.value || contactsOpen.value || tool.value || confirmOpen.value || inputOpen.value) return;
   const t = e.target as HTMLElement | null;
   const inputType = t instanceof HTMLInputElement ? t.type : "";
@@ -763,10 +828,15 @@ function onKeydown(e: KeyboardEvent) {
         !["checkbox", "radio", "button"].includes(inputType)))
   )
     return;
+  if (e.key === "Escape" && selectMode.value) {
+    clearSelection();
+    return;
+  }
+  if (e.key !== "Delete") return;
   if (selectedIds.value.length) {
     e.preventDefault();
     attempt(() => deleteIds([...selectedIds.value]));
-  } else if (selected.value) {
+  } else if (!selectMode.value && selected.value) {
     const id = selected.value.id;
     e.preventDefault();
     attempt(() => deleteIds([id]));
@@ -1065,7 +1135,7 @@ async function submitSettings() {
   if (busy.value || savingPreferences.value) return;
   if (settingsPage.value === "account") return connect(true);
   const save = { sync: saveSchedule, notifications: saveNotifications, translation: saveTranslate,
-    signature: undefined, general: undefined, updates: undefined }[settingsPage.value];
+    signature: undefined, general: undefined, mcp: undefined, updates: undefined }[settingsPage.value];
   if (!save) return;
   savingPreferences.value = true;
   try {
@@ -1434,6 +1504,7 @@ const editor = useEditor({
     StarterKit.configure({
       heading: { levels: [1, 2, 3] },
       codeBlock: false,
+      code: false,
       horizontalRule: {
         HTMLAttributes: { style: "border:0;border-top:1px solid #aabfe3;margin:12px 0;" },
       },
@@ -1444,6 +1515,8 @@ const editor = useEditor({
         HTMLAttributes: { rel: "noopener noreferrer" },
       },
     }),
+    // Pasted inline code must remain compatible with the mail formatting toolbar.
+    Code.extend({ excludes: "code" }),
     SignatureBlock,
     TextStyle,
     Color,
@@ -1495,6 +1568,9 @@ const editor = useEditor({
   onUpdate: () => {
     editorTick.value++;
     syncEditor();
+  },
+  onTransaction: ({ transaction }) => {
+    if (transaction.storedMarksSet) editorTick.value++;
   },
   onSelectionUpdate: () => {
     editorTick.value++;
@@ -1736,24 +1812,6 @@ function recipientKey(field: RecipientField, e: KeyboardEvent) {
     suggestField.value = "";
   }
 }
-async function quotedImages(d: Detail, id: number) {
-  const images: { cid: string; src: string }[] = [];
-  await Promise.all(
-    d.attachments.map(async (a, i) => {
-      if (!a.cid || !a.image) return;
-      let src = a.src;
-      if (!src) {
-        try {
-          src = await call<string>("preview", { id, index: i });
-        } catch {
-          src = null;
-        }
-      }
-      if (src) images.push({ cid: a.cid, src });
-    }),
-  );
-  return images;
-}
 const signatureOpen = ref(false);
 const signatureConfig = computed(() => loadSignature(info.value.signature, acc.value?.email || form.value.email));
 const hasSignature = computed(() => {
@@ -1818,28 +1876,9 @@ async function compose(kind: string) {
           .filter((x) => !excluded.includes(x.toLowerCase()))
           .join(", ");
       }
-      const header = [
-        "-------- 原邮件 --------",
-        "发件人：" + r.sender,
-        "时间：" + date(r),
-        d.to.length ? "收件人：" + d.to.join(", ") : "",
-        d.cc.length ? "抄送：" + d.cc.join(", ") : "",
-        "主题：" + r.subject,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      if (d.html) {
-        const images = await quotedImages(d, r.id);
-        const quoted = prepareReplyHtml(d.html, images);
-        m.html =
-          plainToHtml(header) +
-          "<br><br>" +
-          (quoted
-            ? `<blockquote style="margin:0 0 0 12px;padding-left:12px;border-left:3px solid #ced8e6">${quoted}</blockquote>`
-            : plainToHtml(d.text || ""));
-      } else {
-        m.html = plainToHtml(header + "\n\n" + (d.text || ""));
-      }
+      const quote = await replyQuote(r, d, index =>
+        call<string>("preview", { id: r.id, index }).catch(() => ""));
+      m.html = "<p></p>" + quote.html;
     }
   }
   const config = signatureConfig.value;
@@ -2082,6 +2121,7 @@ async function attach() {
   draft.value.files.push(...(await call<Pick[]>("pick")));
 }
 let unlistenNotificationError: (() => void) | undefined;
+let unlistenReply: (() => void) | undefined;
 let unlistenNotice: (() => void) | undefined;
 const pasting = ref(false);
 let keyPaste: Promise<boolean> | undefined;
@@ -2253,6 +2293,11 @@ onMounted(() => {
       if (!composing) attempt(() => refresh());
     });
     if (composing) return startComposer();
+    unlistenReply = await listen<ReplyRequest>("mcp-quote", async ({ payload }) => {
+      const body = await replyBody(payload, index =>
+        call<string>("preview", { id: payload.row.id, index })).catch(() => null);
+      await call("mcp_quoted", { key: payload.key, body }).catch(() => {});
+    });
     unlistenMailChanged = await listen("mail-changed", () => {
       if (!composing && !migration.value) attempt(() => refresh());
     });
@@ -2289,6 +2334,7 @@ onUnmounted(() => {
   clearInterval(timer);
   clearInterval(autosaveTimer);
   unlisten?.();
+  unlistenReply?.();
   unlistenNotice?.();
   unlistenNotificationError?.();
   unlistenStorage?.();
@@ -2301,6 +2347,12 @@ onUnmounted(() => {
 });
 </script>
 <template>
+  <McpReview v-if="!composing" />
+  <MailContextMenu v-if="contextMenu" :key="contextMenu.row.id" v-bind="contextMenu" :folders="localFolders"
+    @close="contextMenu = undefined"
+    @compose="kind => menuAction((_, row) => openComposer(kind, row.id))"
+    @flag="(key, value) => menuAction(ids => batchFlag(key, value, ids))"
+    @classify="menuClassify" @delete="menuAction(ids => deleteIds(ids))" />
   <main v-if="!composing" :inert="modal === 'settings' || !!migration" :style="layout" :class="[density, { resizing: dragging }]">
     <aside v-show="!collapsed" id="mail-sidebar">
       <div class="logo">
@@ -2567,10 +2619,11 @@ onUnmounted(() => {
             <div v-if="group" class="feed-date">{{ group }}</div>
             <div
               class="row" tabindex="0" :aria-current="r.id === selected?.id"
-              @keydown.enter.self.prevent="openRow(r)" @keydown.space.self.prevent="openRow(r)"
-              :class="{ current: r.id === selected?.id, new: !r.seen }"
+              @keydown.enter.self.prevent="selectRow(r, $event)" @keydown.space.self.prevent="selectRow(r, $event)"
+              @contextmenu.prevent="showMailMenu(r, $event)" @keydown.shift.f10.prevent="showMailMenu(r, $event)"
+              :class="{ current: selectMode ? selectedSet.has(r.id) : r.id === selected?.id, new: !r.seen, targeted: contextMenu?.row.id === r.id }"
               :data-mail-id="r.id"
-              @click="openRow(r)"
+              @click="selectRow(r, $event)"
             >
               <div>
                 <input
@@ -2578,7 +2631,7 @@ onUnmounted(() => {
                   class="row-check" :aria-label="'选择邮件 ' + r.subject"
                   type="checkbox"
                   :checked="selectedSet.has(r.id)"
-                  @click.stop
+                  @click.stop="e => { if (e.shiftKey) selectRow(r, e) }"
                   @change="toggleSelect(r.id, $event)"
                 />
                 <strong>{{
@@ -2984,6 +3037,7 @@ onUnmounted(() => {
         </div>
         <small>仅在点击翻译时向所选服务发送邮件文本，不发送附件。密钥由系统安全保存。第三方服务可能按用量收费。</small>
       </template>
+      <McpPanel v-else-if="settingsPage === 'mcp'" />
       <UpdatePanel v-else-if="settingsPage === 'updates'" :update="update" :pending="pendingSettings.length > 0" />
       <template v-else>
         <div class="prefs-group">
