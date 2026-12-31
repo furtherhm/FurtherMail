@@ -116,6 +116,36 @@ async function find(q: string) {
   }
   return false;
 }
+async function moveSelection(event: KeyboardEvent) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !columns.value) return;
+  const steps: Record<string, [number, number]> = {
+    ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
+  };
+  const step = steps[event.key];
+  if (!step) return;
+  event.preventDefault();
+  let [row, col] = selected.value || [0, 0];
+  const merged = (r: number, c: number) => props.grid.merges.find(
+    ([top, left, bottom, right]) => r >= top && r <= bottom && c >= left && c <= right,
+  );
+  if (selected.value) {
+    const area = merged(row, col);
+    if (area) {
+      row = step[0] > 0 ? area[2] : area[0];
+      col = step[1] > 0 ? area[3] : area[1];
+    }
+    row = Math.max(0, Math.min(props.grid.rows.length - 1, row + step[0]));
+    col = Math.max(0, Math.min(columns.value - 1, col + step[1]));
+  }
+  const area = merged(row, col);
+  selected.value = area ? [area[0], area[1]] : [row, col];
+  const el = box.value!;
+  if (row < first.value || row >= last.value) {
+    top.value = el.scrollTop = Math.max(0, (row - 2) * line.value);
+  }
+  await nextTick();
+  el.querySelector(".chosen")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 defineExpose({ find });
 </script>
 <template>
@@ -134,11 +164,11 @@ defineExpose({ find });
   </div>
   <div
     ref="box"
-    class="grid-view"
+    class="grid-view" tabindex="0" aria-label="使用方向键选择单元格" @keydown="moveSelection"
     :style="{ '--line-height': line + 'px', fontSize: 14 * zoom + 'px' }"
     @scroll="top = box!.scrollTop"
   >
-    <div v-if="!columns" class="muted">空工作表</div>
+    <div v-if="!columns" class="muted preview-state" role="status">空工作表</div>
     <table v-else :style="{ width: (columns * 154 + 58) * zoom + 'px' }">
       <thead>
         <tr>
@@ -164,7 +194,7 @@ defineExpose({ find });
             :class="{
               chosen: selected?.[0] === row.r && selected?.[1] === cell.c,
             }"
-            @click="selected = [row.r, cell.c]"
+            @click="selected = [row.r, cell.c]; box?.focus({ preventScroll: true })"
           >
             {{ cell.value }}
           </td>
@@ -251,4 +281,6 @@ td.chosen {
 tbody tr:hover {
   background: var(--row-hover);
 }
+.grid-view:focus-visible { outline-offset: -2px; }
+td { scroll-margin-top: var(--line-height); scroll-margin-left: 62px; }
 </style>

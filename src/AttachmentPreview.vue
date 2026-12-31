@@ -142,7 +142,10 @@ async function changeEncoding() {
 async function save() {
   const f = file.value;
   try {
-    if (await props.call<boolean>("save", { id: f.id, index: f.index }))
+    const saved = f.index < 0
+      ? await props.call<boolean>("save_embedded_image", { src: f.src })
+      : await props.call<boolean>("save", { id: f.id, index: f.index });
+    if (saved)
       tell("已保存 " + f.name);
   } catch (e) {
     tell(String(e));
@@ -255,6 +258,7 @@ function key(e: KeyboardEvent) {
     e.target.matches("input,select,textarea")
   )
     return;
+  if (e.target instanceof HTMLElement && e.target.closest(".grid-view")) return;
   if (k === "arrowleft" || k === "arrowright") {
     e.preventDefault();
     step(k === "arrowleft" ? -1 : 1);
@@ -326,6 +330,7 @@ onBeforeUnmount(() => {
       >
         <Search />
       </button>
+      <i class="divider" aria-hidden="true"></i>
       <button title="缩小" :disabled="zoom <= 0.5" @click="scale(-0.1)">
         <Minus />
       </button>
@@ -343,6 +348,7 @@ onBeforeUnmount(() => {
       <button title="放大" :disabled="zoom >= 3" @click="scale(0.1)">
         <Plus />
       </button>
+      <i class="divider" aria-hidden="true"></i>
       <button title="另存为 (Ctrl+S)" @click="save"><Download />另存为</button>
       <button :title="full ? '还原窗口' : '铺满窗口'" @click="full = !full">
         <Minimize v-if="full" /><Maximize v-else />
@@ -359,7 +365,7 @@ onBeforeUnmount(() => {
       <button @click="find">查找下一个</button
       ><button title="关闭查找" @click="toggleSearch"><X /></button>
     </div>
-    <div v-if="loading || error" class="status" role="status">
+    <div v-if="loading || error" class="status preview-state" :role="error ? 'alert' : 'status'">
       {{ error || "正在读取附件…" }}
     </div>
     <div v-else-if="image" class="image-pane" @click.self="dialog?.close()">
@@ -413,7 +419,7 @@ onBeforeUnmount(() => {
 .preview {
   padding: 0;
   border: none;
-  border-radius: 16px;
+  border-radius: var(--dialog-radius);
   width: 93vw;
   height: 92vh;
   max-width: 100vw;
@@ -421,7 +427,7 @@ onBeforeUnmount(() => {
   background: var(--panel);
   color: var(--text);
   overflow: hidden;
-  box-shadow: 0 20px 70px #0004;
+  box-shadow: var(--menu-shadow);
 }
 .preview[open] {
   display: flex;
@@ -433,7 +439,7 @@ onBeforeUnmount(() => {
   border-radius: 0;
 }
 .preview::backdrop {
-  background: #11182780;
+  background: var(--overlay);
 }
 header,
 .tabs,
@@ -569,4 +575,6 @@ textarea {
 .paper :deep(img) {
   max-width: 100%;
 }
+.divider { width: 1px; height: 20px; border-radius: 0; background: var(--line); margin: 0 4px; }
+header strong { text-align: left; unicode-bidi: plaintext; }
 </style>

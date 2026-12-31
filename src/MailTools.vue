@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vModalFocus } from "./modalFocus";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   X,
@@ -305,8 +306,8 @@ onMounted(() => {
 onUnmounted(() => clearTimeout(timer));
 </script>
 <template>
-  <div class="overlay tools" @click.self="close">
-    <div class="window" role="dialog" aria-modal="true">
+  <div v-modal-focus class="overlay tools" @keydown.esc.prevent="close" @click.self="close">
+    <div class="window" :aria-label="filesMode ? '附件管理' : '收信规则'" role="dialog" aria-modal="true">
       <header>
         <Paperclip v-if="filesMode" /><ListFilter v-else />
         <h2>{{ filesMode ? "附件管理" : "自动收信规则" }}</h2>
@@ -361,7 +362,7 @@ onUnmounted(() => clearTimeout(timer));
             </option>
           </select>
         </div>
-        <div class="strip">
+        <div class="strip selection-strip">
           <label
             ><input
               type="checkbox"
@@ -457,13 +458,13 @@ onUnmounted(() => clearTimeout(timer));
             <option :value="false">当前规则</option>
             <option :value="true">全部启用规则</option>
           </select>
-          <button class="primary" :disabled="busy || (runAll ? !rules.some(r => r.enabled) : !current?.enabled)" @click="executeRules">立即执行</button>
+          <button class="secondary" :disabled="busy || (runAll ? !rules.some(r => r.enabled) : !current?.enabled)" @click="executeRules">立即执行</button>
           <small v-if="!runAll && !current?.enabled">请先启用当前规则</small>
           <small v-else>预览收件箱全部邮件，保留已有分类</small>
         </div>
         <div class="split" :inert="busy">
           <div class="scroll side">
-            <button class="primary" :disabled="!ready" @click="add">
+            <button class="secondary" :disabled="!ready" @click="add">
               <Plus />新建规则
             </button>
             <button
@@ -553,14 +554,18 @@ onUnmounted(() => clearTimeout(timer));
             </div>
             <small>分类后，收件箱和本地文件夹会显示同一封邮件。</small>
           </div>
-          <p v-else-if="ready">暂无规则，点击「新建规则」开始设置。</p>
+          <div v-else-if="ready" class="rule-empty">
+            <ListFilter /><strong>还没有收信规则</strong>
+            <span>按发件人、主题等条件自动归类邮件。</span>
+            <button class="primary" @click="add"><Plus />新建规则</button>
+          </div>
         </div>
         <div class="strip">
           <small>{{ status }}</small
           ><b /><button @click="close">取消</button
           ><button
             class="primary"
-            :disabled="busy || !ready"
+            :disabled="busy || !ready || JSON.stringify(rules) === original"
             @click="saveRules"
           >
             保存全部规则
@@ -583,7 +588,7 @@ onUnmounted(() => clearTimeout(timer));
   display: flex;
   flex-direction: column;
   background: var(--bg);
-  border-radius: 14px;
+  border-radius: var(--dialog-radius);
   overflow: hidden;
   box-shadow: 0 22px 70px var(--shadow);
 }
@@ -597,7 +602,7 @@ header,
   border-bottom: 1px solid var(--line);
 }
 header {
-  min-height: 60px;
+  min-height: 56px;
 }
 h2 {
   margin: 0;
@@ -696,4 +701,12 @@ p {
   text-align: center;
   color: var(--dim);
 }
+.selection-strip { background: var(--panel); }
+.secondary { color: var(--blue); background: var(--accent); min-height: 34px; border-radius: var(--control-radius); }
+.secondary:hover { background: var(--light); }
+.rule-empty { display: grid; justify-items: center; align-content: center; gap: 12px; color: var(--dim); }
+.rule-empty svg { width: 32px; height: 32px; }
+.rule-empty button svg { width: 16px; height: 16px; }
+.rule-empty strong { font-size: 17px; color: var(--text); }
+.window > .strip:has(.primary:last-child) { min-height: 56px; }
 </style>

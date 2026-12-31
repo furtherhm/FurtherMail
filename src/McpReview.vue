@@ -105,7 +105,7 @@ dialog {
   width: min(590px, 90vw);
   padding: 24px;
   border: 0;
-  border-radius: 16px;
+  border-radius: var(--dialog-radius);
   box-shadow: 0 15px 70px var(--shadow);
 }
 dialog:has(iframe) {
@@ -173,4 +173,8 @@ div {
   justify-content: flex-end;
   gap: 10px;
 }
+h3 { font-size: 17px; }
+button { min-height: 36px; border-radius: var(--control-radius); padding: 8px 16px; }
+button:not(.primary) { background: var(--panel); }
+button:not(.primary):hover { background: var(--hover); }
 </style>

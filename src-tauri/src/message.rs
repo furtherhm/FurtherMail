@@ -17,6 +17,19 @@ pub fn image_type(data: &[u8]) -> Option<&'static str> {
         None
     }
 }
+pub fn save_embedded_image(p: &Value) -> Result<Value> {
+    let (prefix, data) = p["src"].as_str().and_then(|s| s.split_once(',')).context("无效的图片")?;
+    let bytes = STANDARD.decode(data.split_ascii_whitespace().collect::<String>())?;
+    let kind = image_type(&bytes).context("不支持的图片格式")?;
+    ensure!(prefix.eq_ignore_ascii_case(&format!("data:image/{kind};base64")), "图片格式不匹配");
+    let file = rfd::FileDialog::new().set_file_name(format!("image.{kind}")).save_file();
+    if let Some(path) = file {
+        fs::write(path, bytes)?;
+        return Ok(json!(true));
+    }
+    Ok(json!(false))
+}
+
 fn image_url(data: &[u8], kind: &str) -> String {
     format!("data:image/{kind};base64,{}", STANDARD.encode(data))
 }

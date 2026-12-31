@@ -235,8 +235,8 @@ onUnmounted(() => {
   background: var(--form-bg);
   color: var(--text);
   border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: 0 6px 24px var(--shadow);
+  border-radius: var(--menu-radius);
+  box-shadow: var(--menu-shadow);
   padding: 5px;
 }
 button {

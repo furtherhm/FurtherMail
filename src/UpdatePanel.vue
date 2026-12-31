@@ -19,11 +19,11 @@ const mb = (bytes: number) => (bytes / 1048576).toFixed(1) + " MB";
       </button>
     </div>
     <label class="check"
-      ><input type="checkbox" v-model="update.automatic" />启动时检查更新</label
+      ><input type="checkbox" role="switch" v-model="update.automatic" />启动时检查更新</label
     >
     <label class="check"
       ><input
-        type="checkbox"
+        type="checkbox" role="switch"
         v-model="update.preload"
         :disabled="!update.automatic"
       />启动检查发现新版时自动下载，安装前询问我</label

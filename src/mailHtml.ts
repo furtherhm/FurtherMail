@@ -1,7 +1,7 @@
 import purify from "dompurify";
 
 // Keep presentation markup inside the sandbox, never in the application DOM.
-type InlineImage = { cid: string | null; src: string | null };
+type InlineImage = { cid: string | null; src: string | null; image?: boolean };
 function cidKey(value: string) {
   try {
     value = decodeURIComponent(value);
@@ -37,6 +37,7 @@ export function renderMail(
   source: string,
   attachments: InlineImage[] = [],
   dark = false,
+  inline?: Map<number, string | null>,
 ) {
   const root = purify.sanitize(source, {
     WHOLE_DOCUMENT: true,
@@ -132,18 +133,37 @@ export function renderMail(
   });
   const head = root?.querySelector("head");
   if (!root || !head) return "";
-  const sources = new Map<string, string>();
-  for (const { cid, src } of attachments) {
-    if (cid && src) sources.set(cidKey(cid), src);
-  }
-  // Only bytes decoded from this message may reach the sandbox.
+  let nextEmbedded = -1;
+  const sources = new Map<string, number>();
+  attachments.forEach((file, i) => {
+    if (file.cid && !sources.has(cidKey(file.cid)) && (file.src || file.image))
+      sources.set(cidKey(file.cid), i);
+  });
   for (const img of root.querySelectorAll("img")) {
     const ref = img.getAttribute("src")?.trim() || "";
-    const local = /^cid:/i.test(ref) && sources.get(cidKey(ref.slice(4)));
-    if (!local) {
+    const embedded = inline && /^data:image\/(png|jpeg|gif|webp|bmp);base64,[a-z0-9+/=\s]+$/i.test(ref);
+    const index = embedded ? nextEmbedded-- :
+      /^cid:/i.test(ref) ? sources.get(cidKey(ref.slice(4))) : undefined;
+    const local = embedded ? ref : index === undefined ? null : attachments[index].src;
+    if (index === undefined || (!local && !inline)) {
       img.remove();
       continue;
     }
+    if (inline) {
+      inline.set(index, local);
+      const target = local ? img : document.createElement("button");
+      if (!local) {
+        target.textContent = "打开内嵌图片";
+        img.replaceWith(target);
+      }
+      target.dataset.previewIndex = String(index);
+      target.tabIndex = 0;
+      target.title = "点击查看原图";
+      target.setAttribute("role", "button");
+      target.setAttribute("aria-label", img.alt || "查看原图");
+      target.style.setProperty("cursor", "zoom-in", "important");
+    }
+    if (!local) continue;
     img.src = local;
     img.style.setProperty("max-width", "100%", "important");
     img.style.setProperty("height", "auto", "important");
@@ -157,6 +177,8 @@ export function renderMail(
     :where(body){margin:0;font:15px/1.7 'Segoe UI','Microsoft YaHei',sans-serif;overflow-wrap:anywhere}
     :where(table){max-width:100%;box-sizing:border-box}
     :where(pre){white-space:pre-wrap}
+    button[data-preview-index]{font:14px system-ui;border:none;border-radius:8px;padding:7px 12px;background:#e3efff;color:#0056ac}
+    [data-preview-index]:focus-visible{outline:2px solid #1682ee;outline-offset:2px}
   `;
   head.prepend(policy, defaults);
   if (dark) {

@@ -109,6 +109,9 @@ const DEFAULT_EMAIL_FONT = '"Microsoft YaHei", "微软雅黑", sans-serif';
 export function collectBody(html: string, text: string) {
   const box = document.createElement("div");
   box.innerHTML = sanitize(html);
+  for (const link of box.querySelectorAll<HTMLAnchorElement>('a[href^="mailto:"]')) {
+    if (link.textContent?.startsWith("@")) link.style.color = "#0064d9";
+  }
   // Table cells should not inherit paragraph margins inside mail clients.
   for (const p of Array.from(box.querySelectorAll("td p, th p"))) {
     (p as HTMLElement).style.margin = "0";

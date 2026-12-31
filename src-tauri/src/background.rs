@@ -70,6 +70,7 @@ impl Wake {
 #[derive(Default)]
 pub struct Job {
     pub updates: updates::Updates,
+    pub recovery_notice: Mutex<Option<String>>,
     pub draft_windows: Mutex<std::collections::HashMap<i64, String>>,
     pub rule_preview: Mutex<Option<rules::Preview>>,
     pub index_error: Mutex<String>,

@@ -12,6 +12,7 @@ mod notification;
 mod contacts;
 mod composer;
 mod drafts;
+mod recovery;
 mod flags;
 mod mail_ops;
 mod local;
@@ -197,6 +198,8 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut state = json!({
                "targets":targets,
+               "sentDiscovery":db.query_row("SELECT value FROM setting WHERE key='sent_discovery'", [],
+                    |r| r.get::<_,String>(0)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         "signature":db.query_row("SELECT coalesce((SELECT value FROM setting WHERE key='signature'),'')",[],|r|r.get::<_,String>(0))?,
         "hideClassifiedInbox":db.query_row("SELECT coalesce((SELECT value FROM setting WHERE key='hide_classified_inbox'),'0')",[],|r|r.get::<_,String>(0))? == "1",
         "pendingFlags":db.query_row("SELECT count(*) FROM pending_flag p JOIN mail m ON p.mail_id=m.id JOIN folder f ON m.folder=f.id AND m.validity=f.validity WHERE m.uid IS NOT NULL",[],|r|r.get::<_,i64>(0))?,
@@ -263,6 +266,7 @@ impl Store {
         match op {
             "mcp_status" | "mcp_save" | "mcp_rotate" | "mcp_token" | "mcp_confirm" | "mcp_quoted" => return mcp::control(self, op, p),
             "state" => return self.state(),
+            "recovery_notice" => return Ok(json!(self.job.recovery_notice.lock().unwrap().take())),
             "pulse" => return Ok(self.pulse()),
             "set_schedule" => self.save_schedule(p)?,
             "list" => return search::list(&self.db()?, &p, false),
@@ -277,6 +281,7 @@ impl Store {
             }
             "scope_ids" => return search::list(&self.db()?, &p, true),
             "attachments" => return attachments::list(&self.db()?, &p),
+            "save_embedded_image" => return message::save_embedded_image(&p),
             "save_attachments" => return self.save_attachments(&p),
             "rules" => return Ok(json!(rules::load(&self.db()?)?)),
             "preview_rules" => return self.preview_rules(&p),
@@ -633,6 +638,7 @@ fn main() {
             localize_folder_titles(&db)?;
             store.load_schedule(&db)?;
             drop(db);
+            store.restore_snapshots();
             mcp::init(&store);
             store.start_indexer();
             store.start_contacts();

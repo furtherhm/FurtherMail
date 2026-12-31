@@ -185,7 +185,7 @@ onBeforeUnmount(() => {
     </button>
   </div>
   <div class="pdf-body" ref="box" @scroll="scroll">
-    <div v-if="!count" class="muted">{{ error || "正在读取 PDF…" }}</div>
+    <div v-if="!count" class="muted preview-state" :role="error ? 'alert' : 'status'">{{ error || "正在读取 PDF…" }}</div>
     <div
       v-for="n in count"
       :key="n"

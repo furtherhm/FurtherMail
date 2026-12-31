@@ -57,19 +57,35 @@ impl Store {
                         "草稿已在其他窗口编辑"
                     );
                     if op == "discard_draft" {
-                        return self.run("delete", json!({"ids":[id]}));
+                        let synced = drafts::remove_draft(self, id)?;
+                        self.announce();
+                        if !synced {
+                            let _ = self.app.emit_to("main", "compose-notice", "本地草稿已删除，服务器副本删除失败");
+                        }
+                        return Ok(Value::Null);
                     }
                 }
                 if op == "save_draft" {
-                    return self.save_draft(&p, label);
+                    let result = self.save_draft(&p, label)?;
+                    if result["uploaded"] != true {
+                        let _ = self.app.emit_to("main", "compose-notice", "已保存到本地草稿箱，服务器同步失败");
+                    }
+                    return Ok(result);
                 }
                 let result = self.run(op, p)?;
                 if op == "send" {
+                    let _ = self.clear_recovery(label);
                     let _ = self.app.emit_to("main", "compose-notice", &result);
                 }
                 Ok(result)
             }
+            "snapshot" => self.snapshot(label, p),
+            "clear_recovery" => {
+                self.clear_recovery(label)?;
+                Ok(Value::Null)
+            }
             "close_composer" => {
+                self.clear_recovery(label)?;
                 window.destroy()?;
                 Ok(Value::Null)
             }

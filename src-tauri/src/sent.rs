@@ -11,6 +11,7 @@ pub struct Folders {
     pub names: Vec<String>,
     pub sources: Vec<String>,
     pub target: Option<String>,
+    pub automatic: Option<String>,
     pub draft: Option<String>,
     pub trash: Option<String>,
     pub junk: Option<String>,
@@ -98,8 +99,9 @@ pub fn discover(s: &mut Client, preferred: &str) -> Result<Folders> {
         }
         names.push(name);
     }
+    let automatic = special.or_else(|| sources.first().cloned());
     let target = if preferred.is_empty() {
-        special.or_else(|| sources.first().cloned())
+        automatic.clone()
     } else {
         names
             .iter()
@@ -115,6 +117,7 @@ pub fn discover(s: &mut Client, preferred: &str) -> Result<Folders> {
         names,
         sources,
         target,
+        automatic,
         draft,
         trash,
         junk,

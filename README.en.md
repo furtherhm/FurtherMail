@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [Download](https://github.com/furtherhm/FurtherMail/releases/latest) · [Privacy](PRIVACY.md) · [Apache 2.0](LICENSE)
 
-FurtherMail is a local-first desktop mail client built with Rust, Tauri 2, Vue 3 and SQLite. The current version is 0.2.0. The interface is in Simplified Chinese.
+FurtherMail is a local-first desktop mail client built with Rust, Tauri 2, Vue 3 and SQLite. The current version is 0.2.1. The interface is in Simplified Chinese.
 
 ![FurtherMail inbox with fictional messages](docs/inbox.png)
 

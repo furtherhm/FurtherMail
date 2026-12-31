@@ -32,14 +32,12 @@ pub fn delete_server_draft(store: &Store, mid: &str) -> Result<()> {
             s.uid_expunge(uid.to_string())?;
         }
     }
-    if !has_uidplus && !uids.is_empty() {
-        s.expunge()?;
-    }
+    // Without UIDPLUS, leave only the targeted drafts flagged for deletion.
     let _ = s.logout();
     Ok(())
 }
 
-pub fn remove_draft(store: &Store, mail_id: i64) -> Result<()> {
+pub fn remove_draft(store: &Store, mail_id: i64) -> Result<bool> {
     let db = store.db()?;
     let row: Option<(String, Option<String>)> = db
         .query_row(
@@ -48,10 +46,8 @@ pub fn remove_draft(store: &Store, mail_id: i64) -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((mid, file)) = row else {
-        return Ok(());
-    };
-    let _ = delete_server_draft(store, &mid);
+    let (mid, file) = row.context("草稿不存在")?;
+    let server_deleted = delete_server_draft(store, &mid).is_ok();
     let tx = db.unchecked_transaction()?;
     tx.execute("DELETE FROM draft WHERE mail_id=?", [mail_id])?;
     tx.execute("DELETE FROM mail WHERE id=?", [mail_id])?;
@@ -66,7 +62,7 @@ pub fn remove_draft(store: &Store, mail_id: i64) -> Result<()> {
         }
     }
     let _ = fs::remove_dir_all(store.root.join("drafts").join(mail_id.to_string()));
-    Ok(())
+    Ok(server_deleted)
 }
 
 impl Store {
@@ -97,6 +93,10 @@ impl Store {
     }
 
     pub fn save_draft(&self, p: &Value, label: &str) -> Result<Value> {
+        self.persist_draft(p, label, true)
+    }
+
+    pub fn persist_draft(&self, p: &Value, label: &str, upload: bool) -> Result<Value> {
         let a = self.account()?;
         let existing: Option<(i64, String, String)> = if let Some(id) = p["draftId"].as_i64() {
             let db = self.db()?;
@@ -236,6 +236,9 @@ impl Store {
         }
         self.job.mail_written();
         self.announce();
+        if !upload {
+            return Ok(json!({"id": mail_id}));
+        }
         let uploaded = match self.upload_draft(&a, &raw, &message_id) {
             Ok(()) => json!(true),
             Err(e) => json!({"ok": false, "warning": e.to_string()}),

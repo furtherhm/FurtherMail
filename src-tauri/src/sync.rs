@@ -254,15 +254,8 @@ impl Store {
         let a = self.account()?;
         let mut s = login(&a, &self.password(&a)?)?;
         let db = self.db()?;
-        let sent::Folders {
-            mut names,
-            target,
-            sources,
-            draft,
-            trash,
-            junk,
-            archive,
-        } = if full || mask & SENT != 0 {
+        let discovering = full || mask & SENT != 0;
+        let discovered = if discovering {
             sent::discover(&mut s, &a.sent)?
         } else {
             // Reuse discovered roles between full checks. No folder rewrites on idle polls.
@@ -279,34 +272,44 @@ impl Store {
                 ..Default::default()
             }
         };
-        if full || mask & SENT != 0 {
-            sent::save_roles(
-                &db,
-                &sent::Folders {
-                    names: names.clone(),
-                    sources: sources.clone(),
-                    target: target.clone(),
-                    draft: draft.clone(),
-                    trash: trash.clone(),
-                    junk: junk.clone(),
-                    archive: archive.clone(),
-                },
-            )?;
+        if discovering {
+            sent::save_roles(&db, &discovered)?;
         }
+        let sent::Folders {
+            mut names, target, automatic, sources, draft, trash, junk, archive,
+        } = discovered;
+        // Keep fallback choices separate from the folders we actually sync.
+        let alternatives: Vec<_> = if discovering && automatic.is_none() {
+            names.iter().filter(|name| {
+                !name.eq_ignore_ascii_case("INBOX")
+                    && !sources.contains(name)
+                    && [&draft, &trash, &junk, &archive].iter().all(|role| role.as_ref() != Some(*name))
+            }).map(|name| json!({
+                "key": name, "label": utf7_imap::decode_utf7_imap(name.clone())
+            })).collect()
+        } else {
+            Vec::new()
+        };
         // Discover special-use roles, but do not mirror other IMAP folders.
         names.retain(|name| {
             name.eq_ignore_ascii_case("INBOX") || sources.contains(name)
                 || draft.as_ref() == Some(name) || trash.as_ref() == Some(name)
                 || junk.as_ref() == Some(name)
         });
-        if let Some(name) = &target {
-            db.execute("INSERT OR REPLACE INTO sent_folder VALUES(1,?)", [name])?;
-        } else if full || mask & SENT != 0 {
-            db.execute("DELETE FROM sent_folder", [])?;
-        }
-        if full || mask & SENT != 0 {
-            // Register only the system mailboxes before downloading history.
+        if discovering {
             let tx = db.unchecked_transaction()?;
+            let discovery = json!({
+                "preferred": a.sent,
+                "automatic": automatic.map(utf7_imap::decode_utf7_imap),
+                "alternatives": alternatives,
+            });
+            tx.execute("INSERT OR REPLACE INTO setting(key,value) VALUES('sent_discovery',?)",
+                       [discovery.to_string()])?;
+            if let Some(name) = &target {
+                tx.execute("INSERT OR REPLACE INTO sent_folder VALUES(1,?)", [name])?;
+            } else {
+                tx.execute("DELETE FROM sent_folder", [])?;
+            }
             tx.execute("DELETE FROM sent_source", [])?;
             for source in &sources {
                 tx.execute("INSERT OR IGNORE INTO sent_source VALUES(?)", [source])?;

@@ -1339,19 +1339,21 @@ dependencies = [
 
 [[package]]
 name = "furthermail"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "calamine",
  "cc",
+ "html5ever",
  "imap",
  "imap-proto",
  "keyring",
  "lettre",
  "mail-parser",
  "minisign-verify",
+ "percent-encoding",
  "plist",
  "reqwest",
  "rfd",

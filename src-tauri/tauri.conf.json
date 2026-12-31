@@ -1,6 +1,6 @@
 {
   "productName": "FurtherMail",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "com.furthermail.client",
   "build": { "frontendDist": "../dist" },
   "app": {

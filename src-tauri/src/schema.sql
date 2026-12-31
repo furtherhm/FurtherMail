@@ -143,6 +143,12 @@ INSERT OR IGNORE INTO index_queue(id)
 SELECT id FROM mail WHERE files>0 AND NOT EXISTS
 (SELECT 1 FROM attachment_index WHERE mail_id=mail.id);
 
+-- Recheck historical Content-IDs once. Some senders also assign IDs to regular attachments.
+INSERT OR IGNORE INTO index_queue(id)
+SELECT mail_id FROM attachment_index WHERE inline_image=1
+AND NOT EXISTS (SELECT 1 FROM setting WHERE key='indexed_body_images_v1');
+INSERT OR IGNORE INTO setting(key,value) VALUES('indexed_body_images_v1','1');
+
 -- Local classification links to a mail without replacing its system mailbox.
 CREATE TABLE IF NOT EXISTS local_folder (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

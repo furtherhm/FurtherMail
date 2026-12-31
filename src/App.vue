@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import RecipientInput from "./RecipientInput.vue";
+import { vModalFocus } from "./modalFocus";
+import { useMentions } from "./useMentions";
+import { AtSign, Ellipsis, Tags, Rows3, CircleAlert, CircleCheck } from "lucide-vue-next";
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useMailFeed, type Row } from "./useMailFeed";
@@ -136,6 +140,11 @@ type Info = {
   indexFailures: number;
   indexError: string;
   sentTarget: string | null;
+  sentDiscovery?: {
+    preferred: string;
+    automatic: string | null;
+    alternatives: { key: string; label: string }[];
+  } | null;
   account: Account | null;
   targets: {
     key: string;
@@ -220,11 +229,29 @@ const info = ref<Info>({
 });
 const acc = computed(() => info.value.account);
 const dark = ref(document.body.classList.contains("dark"));
-function toggleTheme() {
-  dark.value = !dark.value;
+const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+const theme = ref(localStorage.getItem("furthermail-theme") || "system");
+function applyTheme() {
+  dark.value = theme.value === "dark" || (theme.value === "system" && systemTheme.matches);
   document.body.classList.toggle("dark", dark.value);
-  localStorage.setItem("furthermail-theme", dark.value ? "dark" : "light");
 }
+function receiveTheme(e: StorageEvent) {
+  if (e.key === "furthermail-theme") theme.value = e.newValue || "system";
+}
+function toggleTheme() {
+  theme.value = dark.value ? "light" : "dark";
+}
+watch(theme, (value) => {
+  if (value === "system") localStorage.removeItem("furthermail-theme");
+  else localStorage.setItem("furthermail-theme", value);
+  applyTheme();
+});
+systemTheme.addEventListener("change", applyTheme);
+window.addEventListener("storage", receiveTheme);
+onUnmounted(() => {
+  systemTheme.removeEventListener("change", applyTheme);
+  window.removeEventListener("storage", receiveTheme);
+});
 const call = <T = void,>(op: string, p: object = {}) =>
   invoke<T>("request", { op, p });
 const form = ref({ ...defaults }),
@@ -245,6 +272,20 @@ const translated = ref<{ missing: number; html?: string; text?: string; subject:
 const showTranslated = ref(false);
 const translating = ref(false);
 let translateRequest = 0;
+function popup(event: MouseEvent, id: string) {
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  const panel = document.getElementById(id);
+  if (!panel) return;
+  if (panel.matches(":popover-open")) return panel.hidePopover();
+  panel.showPopover();
+  const { width, height } = panel.getBoundingClientRect();
+  panel.style.left = Math.max(8, Math.min(innerWidth - width - 8, anchor.right - width)) + "px";
+  panel.style.top = Math.max(8, anchor.bottom + height + 12 <= innerHeight ?
+    anchor.bottom + 6 : anchor.top - height - 6) + "px";
+}
+function closePopup(id: string) {
+  document.getElementById(id)?.hidePopover();
+}
 const advOpen = ref(false),
   sFrom = ref(""),
   sTo = ref(""),
@@ -361,7 +402,8 @@ const translateForm = ref({
 const translateTargets = ["简体中文", "繁體中文", "English", "日本語", "한국어"];
 const draftId = ref<number | null>(null);
 let pendingDraft: Promise<void> | undefined;
-const closingDraft = ref(false);
+const closingDraft = ref("");
+const unchangedDraft = ref(false);
 const draftSaved = ref("");
 let lastDraftSig = "";
 const heading = computed(() =>
@@ -374,14 +416,18 @@ const canReedit = computed(
     !!selected.value &&
     (folder.value === -1 || selected.value.recipients != null),
 );
-const sentLabels = computed(() =>
-  info.value.targets
-    .filter((t) => t.sent)
-    .map((t) =>
-      t.total == null ? t.label : `${t.label} ${t.local}/${t.total}`,
-    )
-    .join("、"),
-);
+const sentDiscovery = computed(() => info.value.sentDiscovery);
+const missingSent = computed(() => !!sentDiscovery.value &&
+  sentDiscovery.value.preferred === (acc.value?.sent || "") && !info.value.sentTarget);
+const automaticSentLabel = computed(() => {
+  const label = sentDiscovery.value?.automatic ||
+    (!sentDiscovery.value && !acc.value?.sent
+      ? info.value.targets.find(t => t.key === info.value.sentTarget)?.label : null);
+  return label ? "自动识别（" + label + "）" : "自动识别";
+});
+const sentChoices = computed(() => [
+  ...info.value.targets, ...(sentDiscovery.value?.alternatives || []),
+]);
 const globalSearch = computed(() => everywhere.value && !!q.value.trim());
 const keywords = computed(() =>
   q.value
@@ -815,7 +861,7 @@ function onKeydown(e: KeyboardEvent) {
     }
     return;
   }
-  if (previewFiles.value.length || contextMenu.value || document.querySelector("dialog[open]")) return;
+  if (document.querySelector(":popover-open") || previewFiles.value.length || contextMenu.value || document.querySelector("dialog[open]")) return;
   if (modal.value || contactsOpen.value || tool.value || confirmOpen.value || inputOpen.value) return;
   const t = e.target as HTMLElement | null;
   const inputType = t instanceof HTMLInputElement ? t.type : "";
@@ -927,48 +973,62 @@ function draftHasContent() {
     editorHasContent()
   );
 }
-function saveDraft() {
-  if (!pendingDraft) {
-    pendingDraft = persistDraft().finally(() => { pendingDraft = undefined; });
-  }
-  return pendingDraft;
+const closeDialog = ref<HTMLDialogElement>();
+let readyToSave = false;
+let snapshotSig = "";
+let snapshotTimer: number;
+let needsSnapshot = false;
+
+function scheduleSnapshot() {
+  if (!readyToSave || busy.value || modal.value !== "write") return;
+  needsSnapshot = true;
+  draftSaved.value = "";
+  clearTimeout(snapshotTimer);
+  snapshotTimer = window.setTimeout(flushSnapshot, 650);
 }
-async function persistDraft() {
-  if (modal.value !== "write") return;
+function flushSnapshot() {
+  if (!needsSnapshot || busy.value || pendingDraft || modal.value !== "write") return;
+  needsSnapshot = false;
+  pendingDraft = persistDraft(true).catch(e => {
+    needsSnapshot = true;
+    draftSaved.value = "本地自动保存失败";
+    error.value = String(e);
+  }).finally(() => { pendingDraft = undefined; });
+}
+async function persistDraft(local: boolean) {
   const signature = draftSignature();
+  if (local && (signature === lastDraftSig || !draftHasContent())) {
+    if (snapshotSig) await call("clear_recovery");
+    snapshotSig = "";
+    draftSaved.value = "";
+    return;
+  }
+  if (local && signature === snapshotSig) {
+    draftSaved.value = "已自动保存到本机";
+    return;
+  }
   const editorHtml = editor.value?.getHTML() || "";
   const text =
     editor.value?.getText({ blockSeparator: "\n" }) || "";
   const body = editor.value
     ? collectBody(editorHtml, text)
     : { html: "", text: "", inline: [] };
-  const has =
-    draft.value.to.trim() ||
-    draft.value.cc.trim() ||
-    draft.value.bcc.trim() ||
-    draft.value.subject.trim() ||
-    draft.value.files.length ||
-    body.text.trim() ||
-    body.html;
-  if (!has) return;
-  const result = await call<{
-    id: number;
-    updated: number;
-    uploaded: unknown;
-  }>("save_draft", {
+  const payload = {
     ...draft.value,
     draftId: draftId.value,
     html: body.html,
     editorHtml,
     text: body.text,
     inline: body.inline,
-  });
+  };
+  if (local) {
+    await call("snapshot", payload);
+    snapshotSig = signature;
+    if (!needsSnapshot) draftSaved.value = "已自动保存到本机";
+    return;
+  }
+  const result = await call<{ id: number }>("save_draft", payload);
   draftId.value = result.id;
-  draftSaved.value =
-    "草稿已保存 " +
-    new Date(result.updated * 1000)
-      .toLocaleTimeString("zh-CN", { hour12: false })
-      .slice(0, 5);
   lastDraftSig = signature;
 }
 
@@ -1303,26 +1363,37 @@ async function migrationSkip() {
     migrationBusy.value = false;
   }
 }
+async function finishCompose(action: "save" | "discard" | "close") {
+  if (busy.value) return;
+  closeDialog.value?.close();
+  busy.value = true;
+  closingDraft.value = action === "save" ? "保存草稿中…" : action === "discard" ? "删除草稿中…" : "关闭中…";
+  try {
+    await pendingDraft;
+    if (action === "save") await persistDraft(false);
+    if (action === "discard" && draftId.value) {
+      await call("discard_draft", { id: draftId.value });
+      draftId.value = null;
+    }
+    if (composing) await call("close_composer");
+    else modal.value = "";
+    readyToSave = false;
+  } finally {
+    closingDraft.value = "";
+    busy.value = false;
+  }
+}
 async function close() {
   if (pasting.value) return tell("正在读取附件，请稍后关闭");
-  if (busy.value) return;
+  if (busy.value || closeDialog.value?.open) return;
   if (modal.value === "write") {
-    busy.value = closingDraft.value = true;
-    try {
-      // A save already uploading may contain an earlier editor snapshot.
-      if (pendingDraft) await pendingDraft;
-      if (draftId.value && !draftHasContent()) {
-        await call("discard_draft", { id: draftId.value });
-        draftId.value = null;
-      } else if (draftHasContent() && draftSignature() !== lastDraftSig) {
-        await saveDraft();
-      }
-    } catch (e) {
-      error.value = String(e);
+    unchangedDraft.value = draftSignature() === lastDraftSig;
+    if (draftId.value || (draftHasContent() && !unchangedDraft.value)) {
+      flushSnapshot();
+      closeDialog.value?.showModal();
       return;
-    } finally {
-      busy.value = closingDraft.value = false;
     }
+    return finishCompose("close");
   }
   if (composing) return call("close_composer");
   modal.value = "";
@@ -1388,6 +1459,7 @@ async function read(r: Row) {
   const data = await call<Detail>("read", { id: r.id });
   if (selected.value?.id !== r.id) return;
   detail.value = data;
+  addressesExpanded.value = false;
   attachmentsExpanded.value = false;
   attachmentsOverflow.value = false;
   await nextTick();
@@ -1400,21 +1472,53 @@ const attachmentsOverflow = ref(false);
 function measureAttachments() {
   const el = attachmentList.value;
   if (!el || attachmentsExpanded.value) return;
-  attachmentsOverflow.value = el.scrollWidth > el.clientWidth + 1;
+  const cards = Array.from(el.querySelectorAll<HTMLElement>(".attachment"));
+  const gap = parseFloat(getComputedStyle(el).columnGap) || 0;
+  attachmentsOverflow.value = cards.reduce((sum, card) => sum + card.offsetWidth + gap, -gap) > el.clientWidth + 1;
 }
+watch(attachmentList, (el, _, cleanup) => {
+  if (!el) return;
+  const resize = new ResizeObserver(measureAttachments);
+  resize.observe(el);
+  cleanup(() => resize.disconnect());
+});
 function toggleAttachments() {
   attachmentsExpanded.value = !attachmentsExpanded.value;
   nextTick(measureAttachments);
 }
-const doc = computed(() =>
-  renderMail(
-    (showTranslated.value ? translated.value?.html : undefined) ||
-      detail.value?.html ||
-      "",
-    detail.value?.attachments,
-    dark.value,
-  ),
+const addressesExpanded = ref(false);
+const rendered = computed(() => {
+  const inline = new Map<number, string | null>();
+  const html = renderMail(
+    (showTranslated.value ? translated.value?.html : undefined) || detail.value?.html || "",
+    detail.value?.attachments, dark.value, inline,
+  );
+  return { html, inline };
+});
+const visibleAttachments = computed(() =>
+  (detail.value?.attachments || []).flatMap((file, index) =>
+    rendered.value.inline.has(index) ? [] : [{ file, index }]),
 );
+watch(visibleAttachments, () => nextTick(measureAttachments));
+function bindMailImages(event: Event) {
+  const frame = event.target as HTMLIFrameElement;
+  const body = frame.contentDocument;
+  if (!body) return;
+  const current = rendered.value;
+  for (const image of body.querySelectorAll<HTMLElement>("[data-preview-index]")) {
+    const index = Number(image.dataset.previewIndex);
+    const open = () => {
+      if (rendered.value === current && current.inline.has(index)) preview(index, true);
+    };
+    image.addEventListener("click", open);
+    image.addEventListener("keydown", e => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        open();
+      }
+    });
+  }
+}
 const shownSubject = computed(() =>
   showTranslated.value && translated.value?.subject
     ? translated.value.subject
@@ -1476,10 +1580,16 @@ const translateMail = async (force = false) => {
 };
 const previewFiles = ref<PreviewFile[]>([]);
 const previewStart = ref(0);
-function preview(index: number) {
+function preview(index: number, inline = false) {
   if (!detail.value || !selected.value) return;
   const id = selected.value.id;
-  previewFiles.value = detail.value.attachments.map((a, i) => ({ ...a, id, index: i })).filter(canPreview);
+  const files = detail.value.attachments.map((a, i) => ({ ...a, id, index: i }));
+  // Negative indices belong to data URLs, never pass them to the MIME save operation.
+  previewFiles.value = inline
+    ? Array.from(rendered.value.inline, ([i, src]) => i >= 0 ? files[i] : {
+        id, index: i, src, image: true, name: "内嵌图片 " + (-i),
+      })
+    : files.filter(f => canPreview(f) && !rendered.value.inline.has(f.index));
   previewStart.value = previewFiles.value.findIndex(f => f.index === index);
 }
 async function save(index?: number) {
@@ -1497,6 +1607,7 @@ const empty = () => ({
   forward: null as number | null,
 });
 const draft = ref(empty());
+watch(draft, scheduleSnapshot, { deep: true });
 const imageInput = ref<HTMLInputElement>();
 const editorTick = ref(0);
 const editor = useEditor({
@@ -1542,6 +1653,7 @@ const editor = useEditor({
   content: "",
   editable: true,
   editorProps: {
+    handleKeyDown: (_view, event): boolean => mentionKey(event),
     attributes: { "aria-label": "正文", spellcheck: "false" },
     transformPastedHTML: (html) => cleanPaste(html),
     handlePaste: (_view, event) => {
@@ -1565,7 +1677,10 @@ const editor = useEditor({
       return false;
     },
   },
+  onBlur: () => hideMention(),
   onUpdate: () => {
+    scheduleSnapshot();
+    updateMention();
     editorTick.value++;
     syncEditor();
   },
@@ -1573,6 +1688,7 @@ const editor = useEditor({
     if (transaction.storedMarksSet) editorTick.value++;
   },
   onSelectionUpdate: () => {
+    updateMention();
     editorTick.value++;
   },
 });
@@ -1623,10 +1739,13 @@ function aligned(align: string) {
   return ed.isActive({ textAlign: align } as any);
 }
 const contacts = ref<Contact[]>([]);
+const { mention, updateMention, chooseMention, mentionKey, hideMention } =
+  useMentions(() => editor.value, () => contacts.value, () => draft.value);
 const contactsOpen = ref(false);
 const contactMode = ref<ContactMode>("manage");
 const contactQuery = ref("");
 const contactEditing = ref(false);
+const creatingContact = ref(false);
 const contactBusy = ref(false);
 const contactForm = ref({ email: "", name: "", note: "" });
 const filteredContacts = computed(() => {
@@ -1647,6 +1766,7 @@ async function loadContacts() {
 function openContacts(mode: ContactMode = "manage") {
   contactMode.value = mode;
   contactQuery.value = "";
+  creatingContact.value = false;
   contactEditing.value = false;
   contactForm.value = { email: "", name: "", note: "" };
   contactsOpen.value = true;
@@ -1657,18 +1777,21 @@ function closeContacts() {
   contactBusy.value = false;
 }
 function newContact() {
+  creatingContact.value = true;
   contactEditing.value = false;
   contactForm.value = { email: "", name: "", note: "" };
 }
 function editContact(c: Contact) {
+  creatingContact.value = false;
   contactEditing.value = true;
   contactForm.value = { email: c.email, name: c.name, note: c.note };
 }
 async function saveContact() {
-  if (contactBusy.value) return;
+  if (contactBusy.value || (!contactEditing.value && !creatingContact.value)) return;
   contactBusy.value = true;
   await attempt(async () => {
     await call("contact_save", { ...contactForm.value });
+    creatingContact.value = false;
     contactEditing.value = false;
     contactForm.value = { email: "", name: "", note: "" };
     await loadContacts();
@@ -1687,7 +1810,7 @@ async function deleteContact(c: Contact) {
   )
     return;
   await call("contact_delete", { email: c.email });
-  if (contactForm.value.email === c.email) newContact();
+  if (contactForm.value.email === c.email) contactEditing.value = creatingContact.value = false;
   await loadContacts();
 }
 function pickContact(c: Contact) {
@@ -1696,7 +1819,7 @@ function pickContact(c: Contact) {
     return;
   }
   const key = contactMode.value;
-  const current = draft.value[key].trim();
+  const current = draft.value[key].trim().replace(/[,;，；]+$/, "");
   const existing = current
     .split(/[\r\n,;，；]+/)
     .map((x) => x.trim().toLowerCase())
@@ -1708,6 +1831,12 @@ function pickContact(c: Contact) {
 }
 const suggestField = ref<RecipientField | "">("");
 const suggestIndex = ref(0);
+const recipientFields = [
+  { field: "to", title: "收件人" }, { field: "cc", title: "抄送" }, { field: "bcc", title: "密送" },
+] as const;
+const showCopies = ref(false);
+const copiesPresent = computed(() => !!(draft.value.cc || draft.value.bcc));
+watch(copiesPresent, present => { if (present) showCopies.value = true; });
 const recipientExpanded = ref<Record<RecipientField, boolean>>({
   to: false,
   cc: false,
@@ -1794,7 +1923,7 @@ function chooseSuggestion(c: Contact) {
   suggestField.value = "";
 }
 function recipientKey(field: RecipientField, e: KeyboardEvent) {
-  if (suggestField.value !== field || !suggestions.value.length) return;
+  if (e.isComposing || e.keyCode === 229 || suggestField.value !== field || !suggestions.value.length) return;
   if (e.key === "ArrowDown") {
     e.preventDefault();
     suggestIndex.value = (suggestIndex.value + 1) % suggestions.value.length;
@@ -1965,6 +2094,15 @@ function undo() {
 function redo() {
   editor.value?.chain().focus().redo().run();
 }
+function insertMention() {
+  const ed = editor.value;
+  if (!ed) return;
+  if (!contacts.value.length) return tell("通讯录中暂无可提及的联系人");
+  const { $from } = ed.state.selection;
+  const space = $from.parentOffset && !/\s$/.test($from.nodeBefore?.text || "");
+  ed.chain().focus().unsetLink().insertContent(space ? " @" : "@").run();
+  nextTick(updateMention);
+}
 async function insertLink() {
   const ed = editor.value;
   if (!ed) return;
@@ -2097,6 +2235,7 @@ async function send() {
   const editorHtml = ed.getHTML();
   const text = ed.getText({ blockSeparator: "\n" });
   const body = collectBody(editorHtml, text);
+  flushSnapshot();
   busy.value = true;
   await attempt(async () => {
     if (pendingDraft) await pendingDraft;
@@ -2134,7 +2273,7 @@ type PasteChoice = {
 const pasteChoice = ref<PasteChoice | null>(null);
 
 function canPaste() {
-  return modal.value === "write" && !busy.value && !contactsOpen.value &&
+  return modal.value === "write" && !closeDialog.value?.open && !busy.value && !contactsOpen.value &&
     !signatureOpen.value && !inputOpen.value && !confirmOpen.value &&
     !pasteChoice.value;
 }
@@ -2279,11 +2418,9 @@ async function startComposer() {
     }
     await compose(mode === "new" ? "" : mode);
   }
-  autosaveTimer = window.setInterval(() => {
-    if (modal.value === "write" && !busy.value && !pendingDraft &&
-        draftHasContent() && draftSignature() !== lastDraftSig)
-      saveDraft().catch((e) => (error.value = String(e)));
-  }, 12000);
+  await nextTick();
+  readyToSave = true;
+  autosaveTimer = window.setInterval(flushSnapshot, 4000);
 }
 
 onMounted(() => {
@@ -2324,6 +2461,8 @@ onMounted(() => {
     loadContacts().catch(() => undefined);
     loadSavedSearches().catch(() => undefined);
     await refresh();
+    const recovered = await call<string | null>("recovery_notice");
+    if (recovered) tell(recovered);
     if (!acc.value) canImport.value = await call<boolean>("can_import").catch(() => false);
     document.addEventListener("visibilitychange", pollStatus);
     timer = window.setInterval(pollStatus, 3000);
@@ -2333,6 +2472,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", pollStatus);
   clearInterval(timer);
   clearInterval(autosaveTimer);
+  clearTimeout(snapshotTimer);
   unlisten?.();
   unlistenReply?.();
   unlistenNotice?.();
@@ -2433,11 +2573,11 @@ onUnmounted(() => {
           :aria-expanded="!collapsed" @click="collapsed = !collapsed"><PanelLeft /></button>
         <h2 :title="globalSearch ? '全部邮件 · 搜索' : heading">{{ globalSearch ? "全部邮件 · 搜索" : heading }}</h2><b />
         <button v-if="collapsed" title="写邮件" @click="acc ? attempt(() => openComposer('new')) : settings()"><SquarePen /></button>
-        <select v-model="density" class="density" title="邮件列表密度" aria-label="邮件列表密度">
+        <label class="icon-menu" :title="'邮件列表密度 · ' + ({compact:'紧凑',standard:'标准',comfortable:'宽松'})[density]"><Rows3 /><select v-model="density" class="density" title="邮件列表密度" aria-label="邮件列表密度">
           <option value="compact">紧凑</option>
           <option value="standard">标准</option>
           <option value="comfortable">宽松</option>
-        </select>
+        </select></label>
         <button
           type="button"
           :class="{ active: selectMode }"
@@ -2469,12 +2609,13 @@ onUnmounted(() => {
           type="button"
           title="高级搜索" :aria-expanded="advOpen"
           :class="{ active: advOpen }"
-          @click="advOpen = !advOpen"
+          @click="popup($event, 'search-pop')" aria-controls="search-pop"
         >
           <SlidersHorizontal />
         </button>
       </div>
-      <div class="advanced" v-if="advOpen">
+      <div class="advanced floating" id="search-pop" popover="auto" @toggle="advOpen = ($event.target as HTMLElement).matches(':popover-open')">
+        <div class="line"><strong>高级搜索</strong><b /><button @click="closePopup('search-pop')">完成</button></div>
         <div class="pair">
           <label>发件人<input v-model="sFrom" placeholder="姓名或邮箱" /></label>
           <label>收件人<input v-model="sTo" placeholder="姓名或邮箱" /></label>
@@ -2527,12 +2668,10 @@ onUnmounted(() => {
           全部邮件
         </button>
       </div>
-      <div class="scope" v-if="folder === -1 && acc && !globalSearch">
-        <small v-if="sentLabels" :title="sentLabels">{{ sentLabels }}</small>
-        <small v-else>{{
-          info.running ? "正在识别发件目录…" : "尚未匹配服务器发件目录"
-        }}</small>
-        <button @click="settings()">选择目录</button>
+      <div v-if="folder === -1 && acc && !globalSearch && missingSent" class="scope sent-warning" role="status">
+        <CircleAlert />
+        <small>{{ acc.sent ? "所选的已发送目录已不可用" : "未识别到已发送目录" }}</small>
+        <button @click="settings('account')">设置</button>
       </div>
       <div class="filters">
         <div class="segments" role="group" aria-label="邮件状态">
@@ -2546,11 +2685,15 @@ onUnmounted(() => {
         <label class="check"
           ><input type="checkbox" :checked="allSelected" @change="toggleAll" />全选已加载</label
         >
-        <button v-if="more && selectedIds.length < total" @click="attempt(selectScope)">选择全部 {{ total }} 封</button>
-        <button v-if="selectedIds.length" @click="selectedIds = []">取消选择</button>
         <small v-if="selectedIds.length">已选 {{ selectedIds.length }} 封</small>
         <b />
-        <template v-if="selectedIds.length">
+        <button v-if="selectedIds.length || more" title="更多选择操作" @click="popup($event, 'batch-pop')"><Ellipsis /></button>
+        <div id="batch-pop" popover="auto" class="floating batch-pop" @click="closePopup('batch-pop')">
+          <button v-if="more && selectedIds.length < total" @click="attempt(selectScope)">选择全部 {{ total }} 封</button>
+          <button v-if="selectedIds.length" @click="selectedIds = []">取消选择</button>
+        </div>
+        <button type="button" title="退出批量选择" @click="toggleSelectMode"><X /></button>
+        <div class="batch-actions" v-if="selectedIds.length">
           <button
             type="button"
             title="标为已读"
@@ -2579,7 +2722,7 @@ onUnmounted(() => {
           >
             <StarOff />
           </button>
-          <select v-model="moveTarget" title="设置本地分类">
+          <label class="icon-menu" title="设置本地分类"><Tags /><select v-model="moveTarget" title="设置本地分类">
             <option value="">本地分类…</option>
             <optgroup label="添加到">
               <option v-for="f in localFolders" :key="f.id" :value="String(f.id)">添加 · {{ f.name }}</option>
@@ -2588,7 +2731,7 @@ onUnmounted(() => {
             <optgroup v-if="localFolders.length" label="仅移除指定分类">
               <option v-for="f in localFolders" :key="f.id" :value="'remove:' + f.id">移除 · {{ f.name }}</option>
             </optgroup>
-          </select>
+          </select></label>
           <button
             type="button"
             v-if="moveTarget"
@@ -2604,10 +2747,7 @@ onUnmounted(() => {
           >
             <Trash2 />
           </button>
-        </template>
-        <button type="button" title="退出批量选择" @click="toggleSelectMode">
-          <X />
-        </button>
+        </div>
       </div>
       <div class="feed">
         <button v-if="added" class="feed-new" @click="toTop"><ChevronUp />{{ added }} 封新邮件</button>
@@ -2701,6 +2841,16 @@ onUnmounted(() => {
         >
           <Star :class="{ gold: selected.star }" />
         </button>
+        <label v-if="!selected.draft && selected.slot !== -3 && selected.slot !== -2" class="icon-menu" title="设置本地分类">
+          <Tags />
+          <select aria-label="设置本地分类" @change="classifyOne">
+            <option value="">添加分类…</option>
+            <option v-for="f in localFolders" :key="f.id" :value="f.id" :disabled="selected.localIds.includes(f.id)">
+              {{ selected.localIds.includes(f.id) ? "✓ " : "" }}{{ f.name }}
+            </option>
+            <option value="new">＋ 新建文件夹</option>
+          </select>
+        </label>
         <button title="另存 EML" @click="attempt(() => save())">
           <Download />
         </button>
@@ -2712,13 +2862,6 @@ onUnmounted(() => {
         </button>
       </header>
       <div class="meta">
-        <select v-if="!selected.draft && selected.slot !== -3 && selected.slot !== -2" class="classify" title="设置本地分类，原邮箱仍显示此邮件" @change="classifyOne">
-          <option value="">添加分类…</option>
-          <option v-for="f in localFolders" :key="f.id" :value="f.id" :disabled="selected.localIds.includes(f.id)">
-            {{ selected.localIds.includes(f.id) ? "✓ " : "" }}{{ f.name }}
-          </option>
-          <option value="new">＋ 新建文件夹</option>
-        </select>
         <h2>{{ shownSubject }}</h2>
         <small
           v-if="showTranslated && translated && translated.subject !== selected.subject"
@@ -2735,16 +2878,15 @@ onUnmounted(() => {
         <div class="sender">
           <i aria-hidden="true">{{ Array.from(selected.sender.replace(/^[\s"'<]+/, ""))[0]?.toUpperCase() || "@" }}</i>
           <div>
-            <strong>{{ selected.sender }}</strong>
-            <p>
-              收件人　{{ detail.to.join(", ") }}<br v-if="detail.cc.length" />{{
-                detail.cc.length ? "抄送　" + detail.cc.join(", ") : ""
-              }}
+            <div class="sender-line"><strong>{{ selected.sender }}</strong><time>{{ date(selected) }}</time></div>
+            <p v-for="group in [{label:'收件人', items:detail.to}, {label:'抄送', items:detail.cc}].filter(g => g.items.length)" :key="group.label">
+              {{ group.label }}　{{ (addressesExpanded ? group.items : group.items.slice(0, 2)).join(", ") }}
+              <button v-if="group.items.length > 2 && !addressesExpanded" @click="addressesExpanded = true">等 {{ group.items.length }} 人 <ChevronDown /></button>
             </p>
           </div>
         </div>
         <div class="line">
-          {{ date(selected) }}<b /><button
+          <button v-if="addressesExpanded" @click="addressesExpanded = false">收起地址 <ChevronUp /></button><b /><button
             v-if="detail.html || detail.text"
             :class="{ active: showTranslated }"
             :disabled="translating"
@@ -2779,6 +2921,8 @@ onUnmounted(() => {
             {{ plain ? "查看 HTML" : "纯文本" }}
           </button>
         </div>
+      </div>
+      <div class="file-strip" v-if="visibleAttachments.length">
         <div
           ref="attachmentList"
           class="files attachments"
@@ -2786,16 +2930,15 @@ onUnmounted(() => {
             expanded: attachmentsExpanded,
             overflowing: attachmentsOverflow,
           }"
-          v-if="detail.attachments.length"
         >
-          <div class="attachment" v-for="(a, i) in detail.attachments" :key="i">
+          <div class="attachment" v-for="{ file: a, index: i } in visibleAttachments" :key="i">
             <button
               :title="(canPreview(a) ? '预览 ' : '另存为 ') + a.name"
               @click="canPreview(a) ? preview(i) : attempt(() => save(i))"
             >
               <img v-if="a.src" :src="a.src" alt="" /><Paperclip v-else />
               <span>{{ a.name }}</span>{{ Math.ceil(a.size / 1024) }} KB
-              <template v-if="canPreview(a)">预览</template><Download v-else />
+              <Download v-if="!canPreview(a)" />
             </button>
             <button
               v-if="canPreview(a)"
@@ -2814,15 +2957,16 @@ onUnmounted(() => {
             {{
               attachmentsExpanded
                 ? "收起"
-                : `展开全部 (${detail.attachments.length})`
+                : `展开全部 (${visibleAttachments.length})`
             }}
           </button>
         </div>
       </div>
       <iframe
         v-if="!plain && detail.html"
-        sandbox=""
-        :srcdoc="doc"
+        sandbox="allow-same-origin"
+        @load="bindMailImages"
+        :srcdoc="rendered.html"
         title="邮件正文"
       ></iframe>
       <pre v-else>{{
@@ -2870,7 +3014,7 @@ onUnmounted(() => {
       ><span v-if="info.flagError" :title="info.flagError">{{
         info.flagError
       }}</span
-      >{{ info.status || (acc ? "本地缓存" : "尚未连接") }}<b />{{
+      >{{ info.status || (acc ? "" : "尚未连接") }}<b />{{
         info.mailTotal
       }}
       封邮件
@@ -2947,11 +3091,14 @@ onUnmounted(() => {
           >
         </div>
         <label
-          >发信归档目录
+          >已发送邮件保存位置
           <select v-model="form.sent">
-            <option value="">自动识别，未识别时仅保存在本机</option>
+            <option value="">{{ automaticSentLabel }}</option>
+            <option v-if="form.sent && !sentChoices.some(t => t.key === form.sent)" :value="form.sent" disabled>
+              {{ missingSent ? "原目录不可用，请重新选择" : "正在检查原目录…" }}
+            </option>
             <option
-              v-for="target in info.targets"
+              v-for="target in sentChoices"
               :key="target.key"
               :value="target.key"
             >
@@ -2959,6 +3106,7 @@ onUnmounted(() => {
             </option>
           </select></label
         >
+        <small v-if="missingSent" class="sent-help">无法保存到服务器时，发件副本只保存在本机。{{ sentChoices.length ? "请选择服务器上的已发送目录，然后保存并同步。" : "请检查服务器目录并重新同步。" }}</small>
         <small>收发共用登录凭据。已读和星标双向同步，所有识别到的已发送目录都会同步。邮件和附件保存在本机，原文未加密。</small>
       </template>
       <template v-else-if="settingsPage === 'sync'">
@@ -2990,7 +3138,7 @@ onUnmounted(() => {
         </div>
         <div class="prefs-group">
           <label class="check">后台索引与联系人提取
-            <input type="checkbox" v-model="schedule.indexing" :disabled="savingSchedule" />
+            <input type="checkbox" role="switch" v-model="schedule.indexing" :disabled="savingSchedule" />
           </label>
           <small>为全文搜索和附件管理建立索引，并从邮件头提取联系人。磁盘繁忙时可暂停，已有索引仍可用。</small>
           <div class="line">
@@ -3037,21 +3185,26 @@ onUnmounted(() => {
         </div>
         <small>仅在点击翻译时向所选服务发送邮件文本，不发送附件。密钥由系统安全保存。第三方服务可能按用量收费。</small>
       </template>
-      <McpPanel v-else-if="settingsPage === 'mcp'" />
+      <McpPanel v-else-if="settingsPage === 'mcp'" :ask="askConfirm" />
       <UpdatePanel v-else-if="settingsPage === 'updates'" :update="update" :pending="pendingSettings.length > 0" />
       <template v-else>
+        <div class="prefs-group">
+          <label class="appearance-row">外观
+            <select v-model="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+          </label>
+        </div>
         <div class="prefs-group">
           <div class="line">
             <strong>启动与运行</strong><b />
             <small>{{ startupPending ? "正在访问启动项…" : "更改立即生效" }}</small>
           </div>
           <label class="check">
-            <input type="checkbox" :checked="startup?.enabled" :disabled="!startup || startupPending"
+            <input type="checkbox" role="switch" :checked="startup?.enabled" :disabled="!startup || startupPending"
               @click.prevent="updateStartup(!startup?.enabled)" />
             开机自动启动
           </label>
           <label class="check">
-            <input type="checkbox" :checked="startup?.tray ?? true" :disabled="!startup?.enabled || startupPending"
+            <input type="checkbox" role="switch" :checked="startup?.tray ?? true" :disabled="!startup?.enabled || startupPending"
               @click.prevent="updateStartup(true, !startup?.tray)" />
             自动启动时仅显示托盘或菜单栏图标
           </label>
@@ -3067,7 +3220,7 @@ onUnmounted(() => {
         <div class="prefs-group">
           <label class="check">
             收件箱中隐藏已分类邮件
-            <input type="checkbox" :checked="info.hideClassifiedInbox"
+            <input type="checkbox" role="switch" :checked="info.hideClassifiedInbox"
               @click.prevent="attempt(() => updateHideClassified(!info.hideClassifiedInbox))" />
           </label>
           <small>更改立即生效。仍可在对应分类和全部邮件中查看。</small>
@@ -3119,184 +3272,38 @@ onUnmounted(() => {
     </SettingsWindow>
     <form v-else class="composer" @submit.prevent="send">
       <header>
-        <h2>写邮件{{ draftSaved ? " · " + draftSaved : "" }}</h2>
-        <button type="button" title="关闭并保存草稿" :disabled="busy || pasting" @click="attempt(close)">
-          保存并关闭
+        <h2>写邮件</h2><small role="status">{{ draftSaved }}</small><b />
+        <button type="button" title="关闭写信窗口" :disabled="busy || pasting" @click="attempt(close)">
+          关闭
         </button>
       </header>
       <fieldset :disabled="busy">
-        <label
-          >收件人
-          <div class="pick-row" :class="{ expanded: recipientExpanded.to }">
-            <textarea
-              v-if="recipientExpanded.to"
-              v-model="draft.to"
-              class="recipient-textarea"
-              rows="4"
-              required
-              placeholder="多个邮箱用逗号或换行分隔"
-              @input="recipientInput('to')"
-              @focus="suggestField = 'to'"
-              @blur="blurSuggest('to')"
-              @keydown="recipientKey('to', $event)"
-            ></textarea>
-            <input
-              v-else
-              v-model="draft.to"
-              required
-              placeholder="多个邮箱用逗号分隔"
-              @input="recipientInput('to')"
-              @focus="suggestField = 'to'"
-              @blur="blurSuggest('to')"
-              @keydown="recipientKey('to', $event)"
-            />
-            <button
-              type="button"
-              title="从联系人选择收件人"
-              @click="openContacts('to')"
-            >
-              <Users />
-            </button>
-            <button
-              type="button"
-              class="expand-btn"
-              :title="recipientExpanded.to ? '收起收件人' : '展开展示收件人'"
-              @click="toggleRecipient('to')"
-            >
-              <ChevronUp v-if="recipientExpanded.to" /><ChevronDown v-else />
-            </button>
-            <div
-              class="suggestions"
-              v-if="suggestField === 'to' && suggestions.length"
-            >
-              <button
-                type="button"
-                v-for="(c, i) in suggestions"
-                :key="c.email"
-                :class="{ current: i === activeSuggest }"
-                @mousedown.prevent="chooseSuggestion(c)"
-              >
-                <strong>{{ c.name || c.email }}</strong>
-                <small v-if="c.name">{{ c.email }}</small>
+        <template v-for="{ field, title } in recipientFields" :key="field">
+          <div v-if="field === 'to' || showCopies || copiesPresent" class="address-row">
+            <span>{{ title }}</span>
+            <div class="pick-row" :class="{ expanded: recipientExpanded[field] }">
+              <textarea v-if="recipientExpanded[field]" v-model="draft[field]" class="recipient-textarea"
+                :aria-label="title" rows="4" placeholder="多个邮箱用逗号或换行分隔"
+                @input="recipientInput(field)" @keydown="recipientKey(field, $event)" @blur="blurSuggest(field)" />
+              <RecipientInput v-else v-model="draft[field]" :label="title"
+                :suggesting="suggestField === field" @typing="recipientInput(field)"
+                @keypress="recipientKey(field, $event)" @leave="blurSuggest(field)" />
+              <button type="button" :title="'从联系人选择' + title" @click="openContacts(field)"><Users /></button>
+              <button type="button" :title="(recipientExpanded[field] ? '收起' : '展开编辑') + title" @click="toggleRecipient(field)">
+                <ChevronUp v-if="recipientExpanded[field]" /><ChevronDown v-else />
               </button>
+              <button v-if="field === 'to' && !copiesPresent" type="button" class="copy-toggle"
+                :aria-expanded="showCopies" @click="showCopies = !showCopies">{{ showCopies ? '收起' : '抄送 / 密送' }}</button>
+              <div class="suggestions" v-if="suggestField === field && suggestions.length">
+                <button type="button" v-for="(c, i) in suggestions" :key="c.email"
+                  :class="{ current: i === activeSuggest }" @mousedown.prevent="chooseSuggestion(c)">
+                  <strong>{{ c.name || c.email }}</strong><small v-if="c.name">{{ c.email }}</small>
+                </button>
+              </div>
             </div>
           </div>
-        </label>
-        <div
-          class="pair recipient-pair"
-          :class="{
-            expanded: recipientExpanded.cc || recipientExpanded.bcc,
-          }"
-        >
-          <label
-            >抄送
-            <div class="pick-row" :class="{ expanded: recipientExpanded.cc }">
-              <textarea
-                v-if="recipientExpanded.cc"
-                v-model="draft.cc"
-                class="recipient-textarea"
-                rows="4"
-                placeholder="多个邮箱用逗号或换行分隔"
-                @input="recipientInput('cc')"
-                @focus="suggestField = 'cc'"
-                @blur="blurSuggest('cc')"
-                @keydown="recipientKey('cc', $event)"
-              ></textarea>
-              <input
-                v-else
-                v-model="draft.cc"
-                @input="recipientInput('cc')"
-                @focus="suggestField = 'cc'"
-                @blur="blurSuggest('cc')"
-                @keydown="recipientKey('cc', $event)"
-              />
-              <button
-                type="button"
-                title="从联系人选择抄送"
-                @click="openContacts('cc')"
-              >
-                <Users />
-              </button>
-              <button
-                type="button"
-                class="expand-btn"
-                :title="recipientExpanded.cc ? '收起抄送' : '展开展示抄送'"
-                @click="toggleRecipient('cc')"
-              >
-                <ChevronUp v-if="recipientExpanded.cc" /><ChevronDown v-else />
-              </button>
-              <div
-                class="suggestions"
-                v-if="suggestField === 'cc' && suggestions.length"
-              >
-                <button
-                  type="button"
-                  v-for="(c, i) in suggestions"
-                  :key="c.email"
-                  :class="{ current: i === activeSuggest }"
-                  @mousedown.prevent="chooseSuggestion(c)"
-                >
-                  <strong>{{ c.name || c.email }}</strong>
-                  <small v-if="c.name">{{ c.email }}</small>
-                </button>
-              </div>
-            </div></label
-          ><label
-            >密送
-            <div class="pick-row" :class="{ expanded: recipientExpanded.bcc }">
-              <textarea
-                v-if="recipientExpanded.bcc"
-                v-model="draft.bcc"
-                class="recipient-textarea"
-                rows="4"
-                placeholder="多个邮箱用逗号或换行分隔"
-                @input="recipientInput('bcc')"
-                @focus="suggestField = 'bcc'"
-                @blur="blurSuggest('bcc')"
-                @keydown="recipientKey('bcc', $event)"
-              ></textarea>
-              <input
-                v-else
-                v-model="draft.bcc"
-                @input="recipientInput('bcc')"
-                @focus="suggestField = 'bcc'"
-                @blur="blurSuggest('bcc')"
-                @keydown="recipientKey('bcc', $event)"
-              />
-              <button
-                type="button"
-                title="从联系人选择密送"
-                @click="openContacts('bcc')"
-              >
-                <Users />
-              </button>
-              <button
-                type="button"
-                class="expand-btn"
-                :title="recipientExpanded.bcc ? '收起密送' : '展开展示密送'"
-                @click="toggleRecipient('bcc')"
-              >
-                <ChevronUp v-if="recipientExpanded.bcc" /><ChevronDown v-else />
-              </button>
-              <div
-                class="suggestions"
-                v-if="suggestField === 'bcc' && suggestions.length"
-              >
-                <button
-                  type="button"
-                  v-for="(c, i) in suggestions"
-                  :key="c.email"
-                  :class="{ current: i === activeSuggest }"
-                  @mousedown.prevent="chooseSuggestion(c)"
-                >
-                  <strong>{{ c.name || c.email }}</strong>
-                  <small v-if="c.name">{{ c.email }}</small>
-                </button>
-              </div>
-            </div></label
-          >
-        </div>
-        <label>主题<input v-model="draft.subject" /></label>
+        </template>
+        <label class="address-row"><span>主题</span><input v-model="draft.subject" /></label>
         <div class="rich">
           <div class="editor-bar" role="toolbar" aria-label="正文格式">
             <select
@@ -3352,6 +3359,10 @@ onUnmounted(() => {
             >
               <Strikethrough />
             </button>
+            <button type="button" title="段落、列表及更多格式" @mousedown.prevent @click="popup($event, 'format-options')">
+              <Ellipsis />
+            </button>
+            <div id="format-options" popover="auto" class="floating format-options" @click="closePopup('format-options')">
             <button
               type="button"
               title="左对齐"
@@ -3415,6 +3426,7 @@ onUnmounted(() => {
             >
               <TextQuote />
             </button>
+            </div>
             <button
               type="button"
               title="插入链接"
@@ -3423,6 +3435,10 @@ onUnmounted(() => {
               @click="insertLink"
             >
               <Link />
+            </button>
+            <button type="button" title="提及联系人（@）" aria-label="提及联系人"
+              @mousedown.prevent @click="insertMention">
+              <AtSign />
             </button>
             <button
               type="button"
@@ -3496,25 +3512,27 @@ onUnmounted(() => {
             <span>{{ f.name }}</span><X />
           </button>
         </div>
-        <div class="line">
+      </fieldset>
+      <fieldset :disabled="busy" class="send-actions">
           <button type="button" @click="attempt(attach)">
             <Paperclip />添加附件</button
           ><button type="button" :disabled="pasting" title="粘贴文件管理器中复制的文件 (Ctrl/⌘+V)"
             @click="pasteAttachments(true)">粘贴附件</button>
-          <b />发送后保存到已发送<button class="primary" :disabled="pasting">
-            <Send />{{ closingDraft ? "保存草稿中…" : busy ? "提交中…" : "发送" }}
+          <b /><small>发送后保存到已发送</small><button class="primary" :disabled="pasting">
+            <Send />{{ closingDraft || (busy ? "提交中…" : "发送") }}
           </button>
-        </div>
       </fieldset>
     </form>
   </div>
   <SignatureDialog v-if="signatureOpen" :config="signatureConfig" :writing="modal === 'write'"
     :has-signature="hasSignature" :save="saveSignature"
     @remove="removeSignature" @close="signatureOpen = false" />
-  <div class="overlay top" v-if="contactsOpen" @click.self="!contactBusy && closeContacts()">
-    <form class="contacts" @submit.prevent="saveContact">
+  <div v-modal-focus class="overlay top" v-if="contactsOpen" @keydown.esc.prevent="!contactBusy && closeContacts()" @click.self="!contactBusy && closeContacts()">
+    <form class="contacts" role="dialog" aria-modal="true" :aria-label="contactTitle" @submit.prevent="saveContact">
       <header>
-        <h2>{{ contactTitle }}</h2>
+        <h2>{{ contactTitle }}</h2><b />
+        <button v-if="contactMode === 'manage' && !contactEditing && !creatingContact" type="button"
+          title="添加联系人" @click="newContact"><Plus /></button>
         <button type="button" title="关闭" @click="closeContacts"><X /></button>
       </header>
       <fieldset :disabled="contactBusy">
@@ -3527,7 +3545,7 @@ onUnmounted(() => {
         </div>
         <div
           class="contact-edit"
-          v-if="contactMode === 'manage' && contactEditing"
+          v-if="contactMode === 'manage' && (contactEditing || creatingContact)"
         >
           <div class="pair">
             <label
@@ -3543,16 +3561,11 @@ onUnmounted(() => {
           </div>
           <label>备注<input v-model.trim="contactForm.note" /></label>
           <div class="line">
-            <button type="button" @click="newContact">取消</button><b />
+            <button type="button" @click="contactEditing = creatingContact = false">取消</button><b />
             <button class="primary" :disabled="contactBusy">
               {{ contactBusy ? "保存中…" : "保存" }}
             </button>
           </div>
-        </div>
-        <div class="line" v-else-if="contactMode === 'manage'">
-          <button type="button" class="primary" @click="newContact">
-            <Plus />添加联系人
-          </button>
         </div>
         <div class="contact-list">
           <div
@@ -3577,19 +3590,19 @@ onUnmounted(() => {
                 title="删除"
                 @click.stop="attempt(() => deleteContact(c))"
               >
-                <X />
+                <Trash2 />
               </button>
             </template>
             <button
               v-else
               type="button"
-              class="primary"
+              class="contact-choose"
               @click.stop="pickContact(c)"
             >
               选择
             </button>
           </div>
-          <div class="muted" v-if="!filteredContacts.length">
+          <div class="muted empty-contact" v-if="!filteredContacts.length">
             {{
               contactQuery
                 ? "没有匹配的联系人"
@@ -3600,12 +3613,12 @@ onUnmounted(() => {
       </fieldset>
     </form>
   </div>
-  <div class="overlay top" v-if="confirmOpen" @click.self="answerConfirm(false)">
-    <div class="dialog-card" role="dialog" aria-modal="true">
-      <h2>{{ confirmTitle }}</h2>
+  <div v-modal-focus class="overlay top" v-if="confirmOpen" @keydown.esc.prevent="answerConfirm(false)" @click.self="answerConfirm(false)">
+    <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">{{ confirmTitle }}</h2>
       <p>{{ confirmMessage }}</p>
       <div class="line">
-        <b /><button type="button" @click="answerConfirm(false)">取消</button>
+        <b /><button type="button" data-safe @click="answerConfirm(false)">取消</button>
         <button
           type="button"
           class="primary"
@@ -3617,8 +3630,8 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
-  <div class="overlay top" v-if="inputOpen" @click.self="answerText(null)">
-    <form class="dialog-card" @submit.prevent="answerText(inputValue)">
+  <div v-modal-focus class="overlay top" v-if="inputOpen" @keydown.esc.prevent="answerText(null)" @click.self="answerText(null)">
+    <form class="dialog-card" role="dialog" aria-modal="true" :aria-label="inputTitle" @submit.prevent="answerText(inputValue)">
       <h2>{{ inputTitle }}</h2>
       <label
         ><input autofocus v-model.trim="inputValue" autocomplete="off"
@@ -3629,8 +3642,8 @@ onUnmounted(() => {
       </div>
     </form>
   </div>
-  <div class="overlay top" v-if="pasteChoice" @click.self="pasteChoice = null">
-    <div class="dialog-card" role="dialog" aria-modal="true">
+  <div v-modal-focus class="overlay top" v-if="pasteChoice" @click.self="pasteChoice = null">
+    <div class="dialog-card" role="dialog" aria-modal="true" aria-label="粘贴方式">
       <h2>粘贴方式</h2>
       <p v-if="pasteChoice.table">
         检测到表格（{{ pasteChoice.table.rows }} 行 ×
@@ -3670,7 +3683,7 @@ onUnmounted(() => {
     </div>
   </div>
   <AttachmentPreview v-if="previewFiles.length" :files="previewFiles" :start="previewStart" :call="call" @close="previewFiles = []" />
-  <div class="overlay top" v-if="migration">
+  <div v-modal-focus class="overlay top" v-if="migration">
     <div ref="migrationCard" class="dialog-card migration-card" role="dialog" aria-modal="true" aria-labelledby="migration-title" tabindex="-1">
       <template v-if="migrationPhase === 'offer'">
         <h2 id="migration-title">将 FMail 账户导入 FurtherMail？</h2>
@@ -3734,8 +3747,29 @@ onUnmounted(() => {
       </template>
     </div>
   </div>
-  <button v-if="error" class="toast err" @click="error = ''">
+  <dialog ref="closeDialog" class="draft-close" aria-labelledby="draft-question" aria-describedby="draft-consequence">
+    <h2 id="draft-question">{{ unchangedDraft ? "要保留这封草稿吗？" : "要将邮件保存到草稿箱吗？" }}</h2>
+    <p id="draft-consequence">{{ draftId
+      ? "删除后无法恢复这封草稿。客户端也会尝试删除服务器上的副本。"
+      : "如果不保存，这封邮件的内容将无法恢复。" }}</p>
+    <div>
+      <button class="discard" @click="attempt(() => finishCompose('discard'))">{{ draftId ? "删除草稿" : "不保存" }}</button>
+      <button @click="closeDialog?.close()">继续编辑</button>
+      <button autofocus class="primary" @click="attempt(() => finishCompose(unchangedDraft ? 'close' : 'save'))">
+        {{ unchangedDraft ? "保留草稿" : "保存草稿" }}
+      </button>
+    </div>
+  </dialog>
+  <div v-if="mention" class="mentions" role="listbox" aria-label="提及联系人"
+    :style="{ left: mention.left + 'px', top: mention.top + 'px' }" @mousedown.prevent>
+    <button v-for="(person, i) in mention.rows" :key="person.email" role="option"
+      :aria-selected="mention.index === i" @mouseenter="mention.index = i" @click="chooseMention(i)">
+      <span>{{ person.name || person.email }}<small>{{ person.email }}</small></span>
+      <small>{{ person.status }}</small>
+    </button>
+  </div>
+  <button v-if="error" class="toast err" role="alert" @click="error = ''"><CircleAlert />
     {{ error }} <X />
   </button>
-  <div v-if="note" class="toast">{{ note }}</div>
+  <div v-if="note" class="toast" role="status"><CircleCheck />{{ note }}</div>
 </template>

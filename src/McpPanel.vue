@@ -52,22 +52,20 @@ async function run(op = "mcp_status", change: Partial<Config> = {}) {
     busy.value = false;
   }
 }
-function sending(e: Event) {
+const props = defineProps<{
+  ask: (title: string, message: string, ok: string, danger: boolean) => Promise<boolean>;
+}>();
+async function sending(e: Event) {
   const el = e.target as HTMLSelectElement;
   const sending = el.value as Config["sending"];
   el.value = state.value!.config.sending;
-  if (
-    sending === "direct" &&
-    !window.confirm(
-      "允许持有令牌的程序直接以你的名义发送邮件？此后发送将跳过确认。",
-    )
-  )
-    return;
-  void run("mcp_save", { sending });
+  if (sending === "direct" && !(await props.ask("允许直接发送邮件？",
+    "持有令牌的程序将能以你的名义发送邮件，发送前不再询问。", "允许直接发送", true))) return;
+  await run("mcp_save", { sending });
 }
-function rotate() {
-  if (window.confirm("旧令牌将立即失效，所有客户端需要更新配置。确定重置？"))
-    void run("mcp_rotate");
+async function rotate() {
+  if (await props.ask("重置访问令牌？", "旧令牌将立即失效。请在所有客户端更新配置。", "重置令牌", true))
+    await run("mcp_rotate");
 }
 async function copy(kind: string) {
   error.value = notice.value = "";
@@ -313,7 +311,7 @@ h3 {
 }
 .permissions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px 36px;
 }
 .mcp-settings select {

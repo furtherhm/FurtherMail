@@ -2,6 +2,48 @@ use super::*;
 use mail_parser::{MessageParser, MimeHeaders};
 use std::io::Write;
 
+use html5ever::tokenizer::{BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
+use std::{cell::RefCell, collections::HashSet};
+
+#[derive(Default)]
+struct ImageRefs(RefCell<HashSet<String>>);
+
+fn cid_key(value: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(value).decode_utf8();
+    decoded.as_deref().unwrap_or(value).trim().trim_matches(['<', '>']).to_owned()
+}
+
+impl TokenSink for ImageRefs {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+        if let Token::TagToken(tag) = token {
+            if tag.kind == StartTag && &*tag.name == "img" {
+                if let Some(src) = tag.attrs.iter().find(|a| &*a.name.local == "src") {
+                    let value = src.value.trim();
+                    if value.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) {
+                        self.0.borrow_mut().insert(cid_key(&value[4..]));
+                    }
+                }
+            }
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+fn image_refs(m: &mail_parser::Message) -> HashSet<String> {
+    if !m.attachments().any(|part| part.content_id().is_some()) {
+        return HashSet::new();
+    }
+    let Some(html) = m.body_html(0) else { return HashSet::new() };
+    let input = BufferQueue::default();
+    input.push_back(html.as_ref().into());
+    let parser = Tokenizer::new(ImageRefs::default(), Default::default());
+    let _ = parser.feed(&input);
+    parser.end();
+    parser.sink.0.into_inner()
+}
+
 pub struct Entry {
     name: String,
     bytes: usize,
@@ -10,6 +52,7 @@ pub struct Entry {
 }
 
 pub fn entries(m: &mail_parser::Message) -> Vec<Entry> {
+    let mut refs = image_refs(m);
     m.attachments()
         .map(|part| {
             let name = message::filename(part);
@@ -36,7 +79,7 @@ pub fn entries(m: &mail_parser::Message) -> Vec<Entry> {
                 name,
                 bytes: part.contents().len(),
                 category,
-                inline: image && part.content_id().is_some(),
+                inline: image && part.content_id().is_some_and(|cid| refs.remove(&cid_key(cid))),
             }
         })
         .collect()
@@ -44,6 +87,9 @@ pub fn entries(m: &mail_parser::Message) -> Vec<Entry> {
 
 pub fn index(db: &Connection, id: i64, entries: Vec<Entry>) -> Result<()> {
     db.execute("DELETE FROM attachment_index WHERE mail_id=?", [id])?;
+    // Keep the MIME ordinal for save/preview, but count only separate files.
+    let files = entries.iter().filter(|entry| !entry.inline).count() as i64;
+    db.execute("UPDATE mail SET files=?1 WHERE id=?2 AND files<>?1", params![files, id])?;
     let mut stmt = db.prepare_cached("INSERT INTO attachment_index VALUES(?,?,?,?,?,?)")?;
     for (i, e) in entries.into_iter().enumerate() {
         stmt.execute(params![

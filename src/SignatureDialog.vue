@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vModalFocus } from "./modalFocus";
 import { ref } from "vue";
 import { X } from "lucide-vue-next";
 import { fonts, sizes, loadSignature, type Signature } from "./signature";
@@ -31,7 +32,7 @@ async function submit(apply: boolean) {
 </script>
 <template>
   <div
-    class="overlay top"
+    v-modal-focus class="overlay top" role="dialog" aria-modal="true" aria-label="邮件签名"
     @click.self="!saving && emit('close')"
     @keydown.esc.prevent="!saving && emit('close')"
   >
@@ -52,6 +53,7 @@ async function submit(apply: boolean) {
           <X />
         </button>
       </header>
+      <div class="signature-scroll">
       <fieldset :disabled="saving">
         <label
           >签名内容
@@ -104,6 +106,7 @@ async function submit(apply: boolean) {
             :disabled="!s.line"
           />
         </div>
+        <small>签名预览</small>
         <div class="sample">
           <hr
             v-if="s.line"
@@ -129,13 +132,15 @@ async function submit(apply: boolean) {
           >可在正文中直接修改本封签名。应用到本封会替换现有签名，或在光标处插入。</small
         >
         <div v-if="error" role="alert">{{ error }}</div>
-        <div class="line">
+      </fieldset>
+      </div>
+      <fieldset :disabled="saving" class="line signature-actions">
           <button v-if="hasSignature" type="button" @click="emit('remove')">
             移除本封签名
           </button>
           <b />
           <button type="submit" :class="{ primary: !writing }">
-            保存默认设置
+            保存为默认
           </button>
           <button
             type="button"
@@ -143,9 +148,8 @@ async function submit(apply: boolean) {
             v-if="writing"
             @click="submit(true)"
           >
-            保存并应用到本封
+            保存并应用
           </button>
-        </div>
       </fieldset>
     </form>
   </div>
@@ -196,6 +200,13 @@ small {
   color: var(--dim);
 }
 [role="alert"] {
-  color: #c84848;
+  color: var(--danger);
 }
+.signature-panel { overflow: hidden; }
+.signature-panel header { flex: none; }
+.signature-scroll { overflow: auto; min-height: 0; }
+.signature-scroll textarea { min-height: 88px; height: 100px; }
+.signature-actions { flex: none; flex-direction: row; padding: 12px 18px; border-top: 1px solid var(--line); }
+.sample { flex-shrink: 0; background: var(--field); }
+.choice input { margin: 0; accent-color: var(--primary); }
 </style>

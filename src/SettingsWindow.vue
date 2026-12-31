@@ -30,6 +30,7 @@ export type SettingsPage = (typeof pages)[number]["id"];
 </script>
 
 <script setup lang="ts">
+import { vModalFocus } from "./modalFocus";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 const current = defineModel<SettingsPage>({ required: true });
 const props = defineProps<{
@@ -76,7 +77,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="prefs"
+    v-modal-focus class="prefs"
     role="dialog"
     aria-modal="true"
     aria-labelledby="prefs-title"
@@ -102,7 +103,7 @@ onUnmounted(() => {
           :aria-selected="current === page.id"
           :tabindex="current === page.id ? 0 : -1"
           :disabled="busy"
-          @click="current = page.id"
+          @click="current = page.id; nextTick(focusTab)"
         >
           <i :style="{ background: page.color }"
             ><component :is="page.icon"
@@ -142,6 +143,7 @@ onUnmounted(() => {
       </div>
       <div class="prefs-actions">
         <small v-if="pending.includes(current)">有未保存的更改</small>
+        <small v-else-if="['mcp', 'updates', 'general'].includes(current)">更改立即生效</small>
         <b />
         <slot name="actions" />
       </div>
@@ -285,8 +287,8 @@ fieldset :deep(small) {
   border-top: 1px solid var(--line);
 }
 .prefs-actions :deep(button) {
-  padding: 9px 16px;
-  border-radius: 18px;
+  padding: 8px 16px;
+  border-radius: var(--control-radius);
 }
 .prefs-actions :deep(button:not(.primary)) {
   background: var(--field);
